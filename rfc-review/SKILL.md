@@ -7,7 +7,7 @@ description: "Review an RFC PR or MR from the problem up: measure the problem, t
 
 An ordinary review checks a change against its own description. An RFC review first asks whether the description is solving the right problem at the right size. Use this for a PR or MR whose title carries `[RFC]`, when the owner names it for review. It adds to [review-pr](../review-pr/SKILL.md)'s *RFC pull requests* rules, which still govern what is posted: one thread per finding and per question, no approval while a question is open.
 
-Assume nothing is decided, even where the RFC records an owner decision: a decision made before the evidence can be reopened by it. Say so when you argue against one, and leave the choice to the owner.
+Assume nothing is decided, even where the RFC records an owner decision: a decision made before the evidence can be reopened by it. Say so when you argue against one, and leave the choice to the owner, asked in the session (step 6).
 
 ## 1. Read the problem before the solution
 
@@ -46,11 +46,13 @@ If a smaller or different design reaches the same goals, say so as a `[new quest
 - the alternative in a few numbered steps, each pointing at the thread that argues it;
 - what the alternative still needs from the original.
 
+When the alternative reopens an owner decision, the thread argues the case for the author, and the choice itself goes to the owner in the session (step 6). The thread marks it as the owner's call, as step 6 says, and never asks the owner.
+
 If the path is right, say that plainly and keep the findings to its gaps.
 
 ## 6. Post and report
 
-Post per review-pr. In a headless review run, such as one a review-scan watch starts, stop there: the PR is the whole report, a question only the owner can settle stays a thread waiting on the owner, and the watch carries the later rounds, so skip the rest of this step and step 7.
+Post per review-pr. In a headless review run, such as one a review-scan watch starts, stop there: there is no session to ask in, so the PR is the whole report, a question only the owner can settle stays a thread waiting on the owner, and the watch carries the later rounds. Skip the rest of this step and step 7.
 
 In a session the owner is reading, tell them, in this order:
 
@@ -60,7 +62,7 @@ In a session the owner is reading, tell them, in this order:
 4. the alternative, if you proposed one;
 5. your position on each open question, with the data behind it.
 
-Ask the owner nothing in the session. A question only the owner can settle stays a thread on the PR, marked waiting on the owner, and the owner answers there. If the owner answers in the session anyway, post their answer on its thread so the author can move it into the spec.
+Then ask the owner, in the session, every question only they can settle: a decision the review reopens, an open question you and the author can't settle, and a `[new question]` that needs their call. Never ask them in a PR comment, but mark each such question as the owner's on its thread, so the author doesn't settle it without them. Say why it is theirs (it reopens a recorded decision, or no evidence settles it), that it is waiting on the owner and has been put to them in the review session, and that it shouldn't be settled on the PR. Address the author there, not the owner. Put all the questions in one message after the report (a question card where the runtime has one). Each one stands on its own, with your recommendation first and the evidence for it. When the owner answers, post the answer on the question's thread, quoting their words with the date, so the author can move it into the spec's decisions.
 
 The review ends at the design. Never suggest implementing it: don't offer to start a delivery step, write its code or delegate it, during the review or after the RFC merges. The owner asks for that when they want it.
 
@@ -68,7 +70,7 @@ The review ends at the design. Never suggest implementing it: don't offer to sta
 
 Use [review-loop](../review-loop/SKILL.md) until the RFC merges, closes or goes quiet.
 
-**Stop watching while anything waits on the owner.** When a question is waiting on the owner, arm no waiter and stop one that is running. Their answer can replace the design, so the author's pushes in the meantime aren't worth a round, and each round would bring the same question back. Tell the owner once, in one line, which threads wait on them and that the review is paused until they are answered. The pause ends at the owner's next message in the session: re-read those threads first, post an answer given in the session on its thread, and start the loop again once nothing waits.
+**Stop watching while anything waits on the owner.** When a question is waiting on the owner, arm no waiter and stop one that is running. Their answer can replace the design, so the author's pushes in the meantime aren't worth a round, and each round would bring the same question back. The questions you asked in the session are the notice: add one line saying the review is paused until they are answered. A question that comes up in a later round is asked in the session the same way. The pause ends at the owner's next message in the session: post each answer on its thread, re-read those threads, and start the loop again once nothing waits.
 
 Two rules for the later rounds:
 
