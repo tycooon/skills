@@ -46,7 +46,7 @@ If a smaller or different design reaches the same goals, say so as a `[new quest
 - the alternative in a few numbered steps, each pointing at the thread that argues it;
 - what the alternative still needs from the original.
 
-When the alternative reopens an owner decision, the thread argues the case for the author, and the choice itself goes to the owner in the session (step 6). The thread never asks the owner.
+When the alternative reopens an owner decision, the thread argues the case for the author, and the choice itself goes to the owner in the session (step 6). The thread marks it as the owner's call, as step 6 says, and never asks the owner.
 
 If the path is right, say that plainly and keep the findings to its gaps.
 
@@ -62,7 +62,7 @@ In a session the owner is reading, tell them, in this order:
 4. the alternative, if you proposed one;
 5. your position on each open question, with the data behind it.
 
-Then ask the owner, in the session, every question only they can settle: a decision the review reopens, an open question you and the author can't settle, and a `[new question]` that needs their call. Never ask them in a PR comment: no thread or reply addresses the owner or marks a question as waiting on them. Put all the questions in one message after the report (a question card where the runtime has one). Each one stands on its own, with your recommendation first and the evidence for it. When the owner answers, post the answer on the question's thread, quoting their words with the date, so the author can move it into the spec's decisions.
+Then ask the owner, in the session, every question only they can settle: a decision the review reopens, an open question you and the author can't settle, and a `[new question]` that needs their call. Never ask them in a PR comment, but mark each such question as the owner's on its thread, so the author doesn't settle it without them. Say why it is theirs (it reopens a recorded decision, or no evidence settles it), that it is waiting on the owner and has been put to them in the review session, and that it shouldn't be settled on the PR. Address the author there, not the owner. Put all the questions in one message after the report (a question card where the runtime has one). Each one stands on its own, with your recommendation first and the evidence for it. When the owner answers, post the answer on the question's thread, quoting their words with the date, so the author can move it into the spec's decisions.
 
 The review ends at the design. Never suggest implementing it: don't offer to start a delivery step, write its code or delegate it, during the review or after the RFC merges. The owner asks for that when they want it.
 
