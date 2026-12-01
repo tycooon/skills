@@ -37,11 +37,16 @@ PR2 = "https://github.com/acme/app/pull/2"
 RECENT = "2026-10-23T10:00:00Z"
 
 
-def act(head=A, updated=RECENT, authors=(), approvers=("review-bot",), threads=(), approved_at=None):
+_UNSET = object()
+
+
+def act(head=A, updated=RECENT, authors=(), approvers=("review-bot",), threads=(), approved_at=None, last_post_at=_UNSET):
     if approved_at is None:
         approved_at = {(who, head) for who in approvers}
-    return {"head": head, "updated": updated, "authors": set(authors), "approved_at": set(approved_at),
-            "noted_at": set(), "author": "dev", "threads": set(threads)}
+    if last_post_at is _UNSET:
+        last_post_at = updated if any(authors) else None
+    return {"head": head, "updated": updated, "authors": set(authors), "last_post_at": last_post_at,
+            "approved_at": set(approved_at), "noted_at": set(), "author": "dev", "threads": set(threads)}
 
 
 SINCE = ["--since", "2026-10-23T11:00:00Z", "--verdict", "approved"]
@@ -884,6 +889,92 @@ class Wait(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertEqual(line, f"error: could not read {PR1} 6 times in a row: graphql failed")
         self.assertEqual(delays, [60, 60, 120, 120, 120])
+
+    def test_own_post_with_activity_within_slack_passes_over(self):
+        post_at = "2026-10-23T10:00:05Z"
+        updated = "2026-10-23T10:00:10Z"
+        alice_at = "2026-10-23T10:01:05Z"
+        code, line, delays = self.run_wait(
+            [row(PR1, updated=updated)], [row(PR1, updated=alice_at)],
+            own=("bot",),
+            activities=[
+                act(updated=updated, authors=("bot",), last_post_at=post_at),
+                act(updated=alice_at, authors=("alice",), last_post_at=alice_at),
+            ],
+        )
+        self.assertEqual((code, delays), (0, [60]))
+        self.assertEqual(line, f"owed: {PR1}: activity at {alice_at}; activity {alice_at}")
+
+    def test_own_post_with_activity_past_slack_is_owed(self):
+        post_at = "2026-10-23T10:00:05Z"
+        updated = "2026-10-23T10:00:35Z"
+        code, line, delays = self.run_wait(
+            [row(PR1, updated=updated)],
+            own=("bot",),
+            activities=[act(updated=updated, authors=("bot",), last_post_at=post_at)],
+        )
+        self.assertEqual((code, delays), (0, []))
+        self.assertEqual(line, f"owed: {PR1}: activity at {updated}; activity {updated}")
+
+    def test_own_post_with_missing_last_post_time_is_owed(self):
+        updated = "2026-10-23T10:00:05Z"
+        missing_key = act(updated=updated, authors=("bot",))
+        missing_key.pop("last_post_at")
+        for label, activity in (("none", act(updated=updated, authors=("bot",), last_post_at=None)),
+                                ("absent", missing_key)):
+            with self.subTest(case=label):
+                code, line, delays = self.run_wait(
+                    [row(PR1, updated=updated)],
+                    own=("bot",), activities=[activity],
+                )
+                self.assertEqual((code, delays), (0, []))
+                self.assertEqual(line, f"owed: {PR1}: activity at {updated}; activity {updated}")
+
+    def test_github_activity_since_exposes_newest_post_time_for_slack_check(self):
+        post_at = "2026-10-23T10:00:05Z"
+        updated = "2026-10-23T10:00:35Z"
+        gql = {"repository": {"pullRequest": {
+            "headRefOid": A, "state": "OPEN", "updatedAt": updated, "author": {"login": "dev"},
+            "comments": {"nodes": [{"author": {"login": "bot"}, "createdAt": post_at, "body": "note"}]},
+            "reviews": {"nodes": []},
+            "reviewThreads": {"nodes": []},
+        }}}
+        out, err = io.StringIO(), io.StringIO()
+        with patch.object(rs, "list_target", return_value=[row(PR1, updated=updated)]), \
+             patch.object(rs, "activity_since", side_effect=REAL_ACTIVITY_SINCE), \
+             patch.object(rs, "gh_graphql", return_value=gql), \
+             patch.object(rs.engine, "Watch", side_effect=AssertionError("wait accessed watch state")), \
+             patch.object(rs.engine, "now_utc", return_value=rs.parse_time(RECENT)), \
+             contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = rs.main(["wait", PR1, "--head", A, "--after", RECENT, "--own", "bot"])
+        self.assertEqual(code, 0)
+        self.assertEqual(out.getvalue().strip(), f"owed: {PR1}: activity at {updated}; activity {updated}")
+
+    def test_gitlab_own_post_with_activity_past_slack_is_owed(self):
+        mr_url = "https://gitlab.com/acme/app/-/merge_requests/7"
+        post_at = "2026-10-23T10:00:05Z"
+        updated = "2026-10-23T10:00:35Z"
+        bot_note = {"system": False, "created_at": post_at, "author": {"username": "bot"}, "body": "LGTM", "type": None}
+
+        def fake_glab_api(host, path):
+            self.assertEqual(host, "gitlab.com")
+            if path.endswith("/merge_requests/7"):
+                return {"sha": A, "updated_at": updated}
+            if "/notes?" in path:
+                return [bot_note]
+            raise AssertionError(f"unexpected glab_api path: {path}")
+
+        out, err = io.StringIO(), io.StringIO()
+        with patch.object(rs, "list_target", return_value=[row(mr_url, updated=updated)]), \
+             patch.object(rs, "activity_since", side_effect=REAL_ACTIVITY_SINCE), \
+             patch.object(rs, "glab_api", side_effect=fake_glab_api), \
+             patch.object(rs, "glab_paged", return_value=[]), \
+             patch.object(rs.engine, "Watch", side_effect=AssertionError("wait accessed watch state")), \
+             patch.object(rs.engine, "now_utc", return_value=rs.parse_time(RECENT)), \
+             contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = rs.main(["wait", mr_url, "--head", A, "--after", RECENT, "--own", "bot"])
+        self.assertEqual(code, 0)
+        self.assertEqual(out.getvalue().strip(), f"owed: {mr_url}: activity at {updated}; activity {updated}")
 
 
 class Spawn(Base):

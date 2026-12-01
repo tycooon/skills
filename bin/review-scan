@@ -206,9 +206,10 @@ def login(author):
 
 def activity_since(url, since):
     """The PR as settle needs it: current head and last-activity time; `authors`, who posted
-    a human comment, review or reply after `since`; `approved_at`, (who, sha) for each formal
-    approval; `noted_at`, (who, sha) for each APPROVED verdict note; `author`, the PR's author;
-    `threads`, who opened each thread still unresolved. `covered` decides which of them count."""
+    a human comment, review or reply after `since`; `last_post_at`, the newest such post's
+    timestamp (or None); `approved_at`, (who, sha) for each formal approval; `noted_at`,
+    (who, sha) for each APPROVED verdict note; `author`, the PR's author; `threads`, who
+    opened each thread still unresolved. `covered` decides which of them count."""
     m = GH_PR.match(url)
     if m:
         owner, name = m[1].split("/")
@@ -219,28 +220,31 @@ def activity_since(url, since):
                   if r.get("submittedAt")]
         posts += [(login(c["author"]), c["createdAt"], c.get("body") or "")
                   for t in pr["reviewThreads"]["nodes"] for c in t["comments"]["nodes"]]
-        recent = [(who, body) for who, at, body in posts if engine.parse_time(at) > since]
+        recent = [(who, at, parsed) for who, at, _ in posts if (parsed := engine.parse_time(at)) > since]
+        last_post_at = max(((parsed, at) for w, at, parsed in recent if w), default=(None, None))[1]
         approved_at = {(login(r["author"]), (r.get("commit") or {}).get("oid")) for r in pr["reviews"]["nodes"]
                        if r.get("state") == "APPROVED"}
         noted_at = verdict_notes((login(c["author"]), c.get("body")) for c in pr["comments"]["nodes"])
         threads = [login(t["first"]["nodes"][0]["author"]) for t in pr["reviewThreads"]["nodes"]
                    if not t["isResolved"] and t["first"]["nodes"]]
-        return {"head": head, "updated": pr["updatedAt"], "authors": {w for w, _ in recent},
-                "approved_at": approved_at, "noted_at": noted_at,
+        return {"head": head, "updated": pr["updatedAt"], "authors": {w for w, _, _ in recent},
+                "last_post_at": last_post_at, "approved_at": approved_at, "noted_at": noted_at,
                 "author": login(pr.get("author")), "threads": set(threads)}
     m = GL_MR.match(url)
     if m:
         base = f"projects/{urllib.parse.quote(m[2], safe='')}/merge_requests/{m[3]}"
         mr = glab_api(m[1], base)
         notes = glab_api(m[1], f"{base}/notes?sort=desc&order_by=created_at&per_page=100")
-        recent = [n for n in notes if not n.get("system") and engine.parse_time(n["created_at"]) > since]
+        recent = [(n["author"]["username"], n["created_at"], parsed) for n in notes
+                  if not n.get("system") and (parsed := engine.parse_time(n["created_at"])) > since]
+        last_post_at = max(((parsed, at) for w, at, parsed in recent if w), default=(None, None))[1]
         # Approvals carry no sha here and may be stale after a push: only verdict notes say which head.
         noted_at = verdict_notes((n["author"]["username"], n.get("body")) for n in notes
                                  if not n.get("system") and n.get("type") is None)
         threads = {d["notes"][0]["author"]["username"] for d in glab_paged(m[1], f"{base}/discussions")
                    if d["notes"] and d["notes"][0].get("resolvable") and not d["notes"][0].get("resolved")}
-        return {"head": mr["sha"], "updated": mr["updated_at"], "authors": {n["author"]["username"] for n in recent},
-                "approved_at": set(), "noted_at": noted_at, "author": None,
+        return {"head": mr["sha"], "updated": mr["updated_at"], "authors": {w for w, _, _ in recent},
+                "last_post_at": last_post_at, "approved_at": set(), "noted_at": noted_at, "author": None,
                 "notes_approve": True, "threads": threads}
     raise engine.ScanError(f"not a PR or MR URL: {url}")
 
@@ -299,11 +303,20 @@ def owed_reason(rec, row, full):
     return None
 
 
+# Forges may stamp PR updatedAt a few seconds after a comment or review is written.
+OWN_ACTIVITY_SLACK = 5
+
+
 def own_activity_only(pr, head, own, login_key):
     if pr["head"] != head:
         return False
     authors = {login_key(who) for who in pr["authors"] if who}
-    return bool(authors) and authors <= own
+    if not (bool(authors) and authors <= own):
+        return False
+    last_post = pr.get("last_post_at")
+    if not last_post:
+        return False
+    return engine.parse_time(pr["updated"]) <= engine.parse_time(last_post) + dt.timedelta(seconds=OWN_ACTIVITY_SLACK)
 
 
 def cmd_wait(a):
