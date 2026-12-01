@@ -97,7 +97,7 @@ class Base(unittest.TestCase):
             a.only = flags[flags.index("--only") + 1]
         return a
 
-    def spawn(self, w, url, brief):
+    def spawn(self, w, url, brief, model=None):
         self.spawned.append((url, brief))
 
     def prs(self):
@@ -327,7 +327,7 @@ class Tick(Base):
         self.assertEqual(self.spawned, [])
 
     def test_a_run_that_fails_to_start_does_not_end_the_tick(self):
-        def spawn(w, url, brief):
+        def spawn(w, url, brief, model=None):
             if url == PR1:
                 raise FileNotFoundError("claude")
             self.spawned.append((url, brief))
@@ -1271,8 +1271,8 @@ class PausedNudge(Base):
                 attempted.set()
             return real_flock(fd, operation)
 
-        def spawn(w, url, brief):
-            self.spawn(w, url, brief)
+        def spawn(w, url, brief, model=None):
+            self.spawn(w, url, brief, model)
             if url == PR1:
                 worker.start()
                 self.assertTrue(attempted.wait(2))
@@ -1621,6 +1621,147 @@ class Model(Base):
         self.assertEqual((cfg["reviewer_model"], cfg["effort"]), ("opus", "high"))
         self.cli("tick", self.watch)
         self.assertTrue(self.spawned)  # state and targets untouched
+
+    def test_rereview_model_set_clear_keep_and_reject_runner_mismatch(self):
+        self.cli("model", self.watch, "opus", "--rereview-model", "sonnet")
+        cfg = rs.Watch(self.watch).load().config
+        self.assertEqual((cfg["reviewer_model"], cfg["rereview_model"]), ("opus", "sonnet"))
+        _, out = self.cli("model", self.watch)
+        self.assertIn("reviewer claude opus (re-reviews: sonnet) at medium effort", out)
+        _, status_out = self.cli("status", self.watch)
+        self.assertIn("reviewer claude opus (medium, re-reviews: sonnet)", status_out)
+        _, list_out = self.cli("list")
+        self.assertIn("reviewer claude opus (re-reviews: sonnet)", list_out)
+
+        # Re-running init without --rereview-model keeps the current value.
+        self.cli("init", self.watch, "--target", "acme/app", "--own", "review-bot")
+        self.assertEqual(rs.Watch(self.watch).load().config["rereview_model"], "sonnet")
+
+        # Switching primary runner while an incompatible rereview_model is set is rejected before saving.
+        before = (rs.HOME / self.watch / "config.json").read_bytes()
+        with self.assertRaisesRegex(SystemExit, "does not match reviewer runner"):
+            self.cli("model", self.watch, "gpt-6-astra")
+        self.assertEqual((rs.HOME / self.watch / "config.json").read_bytes(), before)
+
+        # Switching to Codex while clearing rereview_model works; setting a Claude rereview_model on Codex is rejected.
+        self.cli("model", self.watch, "gpt-6-astra", "--rereview-model", "none")
+        self.assertNotIn("rereview_model", rs.Watch(self.watch).load().config)
+        before = (rs.HOME / self.watch / "config.json").read_bytes()
+        with self.assertRaisesRegex(SystemExit, "does not match reviewer runner"):
+            self.cli("model", self.watch, "--rereview-model", "sonnet")
+        self.assertEqual((rs.HOME / self.watch / "config.json").read_bytes(), before)
+
+        # Setting a matching Codex rereview_model works, and `none` clears it.
+        self.cli("model", self.watch, "--rereview-model", "o4-mini")
+        self.assertEqual(rs.Watch(self.watch).load().config["rereview_model"], "o4-mini")
+        self.cli("model", self.watch, "--rereview-model", "none")
+        self.assertNotIn("rereview_model", rs.Watch(self.watch).load().config)
+        _, out = self.cli("model", self.watch)
+        self.assertNotIn("re-reviews", out)
+
+        # init with mismatched --rereview-model rejects before creating watch state.
+        bad = self.watch + "-mismatch"
+        with self.assertRaisesRegex(SystemExit, "does not match reviewer runner"):
+            self.cli("init", bad, "--target", "acme/app", "--own", "review-bot",
+                     "--reviewer-model", "gpt-6-astra", "--rereview-model", "sonnet")
+        self.assertFalse((rs.HOME / bad).exists())
+
+    def test_rereview_model_used_only_for_settled_prs_and_recorded(self):
+        self.cli("model", self.watch, "opus", "--rereview-model", "sonnet")
+        # Settle PR1 once; leave PR2 unsettled.
+        self.activity[PR1] = act()
+        self.cli("settle", self.watch, PR1, "--head", A, *SINCE)
+        self.listing["acme/app"] = [row(PR1, head=B, updated="2026-10-23T11:00:00Z"), row(PR2, head=A, updated=RECENT)]
+
+        cmds = {}
+        pids = iter(range(5001, 5020))
+
+        class FakePopen:
+            def __init__(self, cmd, **kw):
+                self.pid = next(pids)
+                cmds[cmd[3]] = cmd
+
+        later = rs.dt.datetime(2026, 10, 23, 12, 1, tzinfo=rs.dt.timezone.utc)
+        with patch.object(rs.subprocess, "Popen", FakePopen), \
+             patch.object(rs.shutil, "which", return_value="/bin/claude"), \
+             patch.object(rs.engine, "claude_logged_in", return_value=True), \
+             patch.object(rs.engine, "proc_start", return_value=None), \
+             patch.object(rs.engine, "now_utc", return_value=later):
+            code, _ = self.cli("tick", self.watch, spawn=rs.spawn_run)
+        self.assertEqual(code, 0)
+        w = rs.Watch(self.watch).load()
+        pr1_cmd = cmds[str(w.runs / f"{w.slug(PR1)}.pid")][7:]
+        pr2_cmd = cmds[str(w.runs / f"{w.slug(PR2)}.pid")][7:]
+        self.assertEqual(pr1_cmd[pr1_cmd.index("--model") + 1], "sonnet")
+        self.assertEqual(pr2_cmd[pr2_cmd.index("--model") + 1], "opus")
+        self.assertEqual(self.prs()[PR1]["last_run"]["model"], "sonnet")
+        self.assertEqual(self.prs()[PR2]["last_run"]["model"], "opus")
+
+        with patch.object(rs.engine, "now_utc", return_value=later):
+            _, status_out = self.cli("status", self.watch)
+        self.assertIn("reviewer claude opus (medium, re-reviews: sonnet)", status_out)
+        self.assertIn(f"{PR1}: run started 2026-10-23T12:01:00Z on sonnet ended without settling", status_out)
+        self.assertIn(f"{PR2}: run started 2026-10-23T12:01:00Z on opus ended without settling", status_out)
+
+        # Without a re-review model, even a settled PR uses reviewer_model.
+        self.cli("model", self.watch, "--rereview-model", "none")
+        cmds.clear()
+        self.listing["acme/app"] = [row(PR1, head="c" * 40, updated="2026-10-23T11:30:00Z")]
+        with patch.object(rs.subprocess, "Popen", FakePopen), \
+             patch.object(rs.shutil, "which", return_value="/bin/claude"), \
+             patch.object(rs.engine, "claude_logged_in", return_value=True), \
+             patch.object(rs.engine, "proc_start", return_value=None):
+            code, _ = self.cli("tick", self.watch, spawn=rs.spawn_run)
+        self.assertEqual(code, 0)
+        pr1_cmd = cmds[str(w.runs / f"{w.slug(PR1)}.pid")][7:]
+        self.assertEqual(pr1_cmd[pr1_cmd.index("--model") + 1], "opus")
+        self.assertEqual(self.prs()[PR1]["last_run"]["model"], "opus")
+
+        # Codex uses -m with the re-review model on settled PRs and reviewer_model on unsettled ones.
+        self.cli("model", self.watch, "gpt-6-astra", "--rereview-model", "o4-mini")
+        cmds.clear()
+        self.listing["acme/app"] = [row(PR1, head=B, updated="2026-10-23T11:45:00Z"), row(PR2, head=A, updated=RECENT)]
+        with patch.object(rs.subprocess, "Popen", FakePopen), \
+             patch.object(rs.shutil, "which", return_value="/bin/codex"), \
+             patch.object(rs.engine, "codex_logged_in", return_value=True), \
+             patch.object(rs.engine, "codex_git_dirs", return_value=[]), \
+             patch.object(rs.engine, "proc_start", return_value=None):
+            code, _ = self.cli("tick", self.watch, spawn=rs.spawn_run)
+        self.assertEqual(code, 0)
+        pr1_cmd = cmds[str(w.runs / f"{w.slug(PR1)}.pid")][7:]
+        pr2_cmd = cmds[str(w.runs / f"{w.slug(PR2)}.pid")][7:]
+        self.assertEqual(pr1_cmd[pr1_cmd.index("-m") + 1], "o4-mini")
+        self.assertEqual(pr2_cmd[pr2_cmd.index("-m") + 1], "gpt-6-astra")
+        self.assertEqual(self.prs()[PR1]["last_run"]["model"], "o4-mini")
+        self.assertEqual(self.prs()[PR2]["last_run"]["model"], "gpt-6-astra")
+
+    def test_outside_filter_settle_does_not_use_rereview_model(self):
+        self.cli("model", self.watch, "opus", "--rereview-model", "sonnet")
+        self.activity[PR1] = act(threads=("review-bot",))
+        self.activity[PR2] = act()
+        # PR1 settled with a real verdict (`findings`); PR2 settled `outside-filter` (never reviewed).
+        self.cli("settle", self.watch, PR1, "--head", A, "--since", "2026-10-23T11:00:00Z", "--verdict", "findings")
+        self.cli("settle", self.watch, PR2, "--head", A, "--since", "2026-10-23T11:00:00Z", "--verdict", "outside-filter")
+        self.listing["acme/app"] = [
+            row(PR1, head=B, updated="2026-10-23T11:30:00Z"),
+            row(PR2, head=B, updated="2026-10-23T11:30:00Z"),
+        ]
+
+        seen = {}
+        self.cli("tick", self.watch, spawn=lambda w, url, brief, model=None: seen.setdefault(url, model))
+        self.assertEqual(seen[PR1], "sonnet")
+        self.assertEqual(seen[PR2], "opus")
+        self.assertEqual(self.prs()[PR1]["last_run"]["model"], "sonnet")
+        self.assertEqual(self.prs()[PR2]["last_run"]["model"], "opus")
+
+        # A batch mixing a real-verdict settle and an outside-filter settle uses reviewer_model.
+        w = rs.Watch(self.watch).load()
+        mixed = [(PR1, row(PR1, head=B), "new head", 1), (PR2, row(PR2, head=B), "new head", 1)]
+        self.assertEqual(rs.model_for_batch(w, mixed), "opus")
+
+        # Older state without a verdict field on `settled` still counts as reviewed.
+        w.prs[PR2]["settled"].pop("verdict")
+        self.assertEqual(rs.model_for_batch(w, mixed), "sonnet")
 
 
 class CodexRunner(Base):

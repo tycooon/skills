@@ -5,7 +5,7 @@
                    [--prepare-cmd CMD] [--launcher JSON_ARGV] [--notify-cmd CMD]
                    [--max-items-per-run N] [--max-parallel N]
                    [--max-runs-per-day N] [--max-attempts N]
-                   [--reviewer-model MODEL] [--effort LEVEL]
+                   [--reviewer-model MODEL] [--rereview-model MODEL] [--effort LEVEL]
   agent-watch tick <watch> [--full] [--only KEY] [--dry-run]
   agent-watch settle <watch> <key> --fingerprint F --verdict V [--meta JSON]
   agent-watch recheck <watch> <key> --reason TEXT
@@ -71,7 +71,10 @@ macOS desktop notifications. Linux sends no desktop notification. A notification
 command failure is logged without changing tick accounting. Agent runs also use DIR.
 
 State: $AGENT_WATCH_HOME (default ~/.local/state/agent-watch)/<watch>/prs.json.
-Model IDs select Claude or Codex, as in review-scan. Account/model commands and
+Model IDs select Claude or Codex, as in review-scan. An optional --rereview-model
+(same runner; `none` clears it) is used when every item in a batch already has a
+settled record; `model <watch> [MODEL] [--effort LEVEL] [--rereview-model MODEL|none]`
+updates these in place. Account/model commands and
 former-agent history work the same way. account accepts an ordered list of default,
 config directories or token files containing one CLAUDE_CODE_OAUTH_TOKEN assignment
 (optionally export and quoted). Legacy claude_config remains readable; account writes
@@ -327,8 +330,13 @@ def initialize_watch(w, a, source_config):
     previous = json.loads(old.read_text()) if old.exists() else {}
     model = a.reviewer_model if a.reviewer_model is not None else previous.get("reviewer_model", "opus")
     runner = runner_for_model(model)
+    rereview_arg = getattr(a, "rereview_model", None)
+    rereview = previous.get("rereview_model") if rereview_arg is None else rereview_arg
+    rereview = validate_rereview_model(runner, rereview)
     config = {**source_config, "reviewer_model": model, "effort": a.effort,
               "max_parallel": a.max_parallel, "created": iso(now_utc())}
+    if rereview is not None:
+        config["rereview_model"] = rereview
     if previous:
         for key in ("claude_accounts", "claude_config", "former_agents", "created"):
             if key in previous:
@@ -349,6 +357,31 @@ def runner_for_model(model):
         return "claude"
     raise SystemExit(f"cannot infer a runner for model {model!r}; use a Claude ID, opus/sonnet/haiku, "
                      "or a gpt-*, codex or o-series model")
+
+
+def validate_rereview_model(primary_runner, rereview_model):
+    if rereview_model is None or rereview_model.lower() == "none":
+        return None
+    rereview_runner = runner_for_model(rereview_model)
+    if rereview_runner != primary_runner:
+        raise SystemExit(
+            f"re-review model {rereview_model!r} uses {rereview_runner}, which does not match reviewer runner "
+            f"{primary_runner}; choose a model for the same runner or pass `--rereview-model none`"
+        )
+    return rereview_model
+
+
+def model_for_batch(w, batch):
+    rereview = w.config.get("rereview_model")
+    if rereview and batch and all(SOURCE.reviewed(w.prs.get(k, {})) for k, _, _, _ in batch):
+        return rereview
+    return w.config["reviewer_model"]
+
+
+def reviewer_label(runner, cfg):
+    rereview = cfg.get("rereview_model")
+    extra = f" (re-reviews: {rereview})" if rereview else ""
+    return f"reviewer {runner} {cfg['reviewer_model']}{extra}"
 
 
 def set_runner(config, runner):
@@ -462,8 +495,9 @@ def tick(w, a, spawn):
         try:
             if cfg.get("prepare_cmd"):
                 shell_command(cfg["prepare_cmd"], cfg["run_dir"])
+            model = model_for_batch(w, batch)
             brief = SOURCE.brief(w, batch, listed, now)
-            log = spawn(w, key, brief)
+            log = spawn(w, key, brief, model)
         except (OSError, ScanError, subprocess.SubprocessError) as e:
             not_started.append(key)
             for k, _, reason, _ in batch:
@@ -472,7 +506,7 @@ def tick(w, a, spawn):
         for k, row, reason, attempt in batch:
             rec = w.prs[k]
             run = {"started": iso(now), SOURCE.version_field: row[SOURCE.version_field], "reason": reason,
-                   "recheck": list(rec.get("recheck", []))}
+                   "recheck": list(rec.get("recheck", [])), "model": model}
             if cfg.get("source_cmd"):
                 run["run_key"] = key
                 rec["attempts"] = {"fingerprint": row[SOURCE.version_field], "count": attempt}
@@ -968,8 +1002,9 @@ def codex_git_dirs(directory):
     return list(dict.fromkeys([git_dir, *(str(Path(common_dir) / name) for name in ("objects", "refs", "logs"))]))
 
 
-def spawn_run(w, url, brief):
+def spawn_run(w, url, brief, model=None):
     cfg = w.config
+    model = model or cfg["reviewer_model"]
     runner = w.runner
     launcher = cfg.get("launcher")
     if not launcher:
@@ -996,14 +1031,14 @@ def spawn_run(w, url, brief):
     last_path = run.with_suffix(".last.md")
     if not launcher:
         if runner == "codex":
-            cmd = ["codex", "exec", "-m", cfg["reviewer_model"], "-c", f"model_reasoning_effort={cfg['effort']}",
+            cmd = ["codex", "exec", "-m", model, "-c", f"model_reasoning_effort={cfg['effort']}",
                    "-c", "sandbox_workspace_write.network_access=true"]
             for path in codex_git_dirs(cfg.get("run_dir", str(w.dir))):
                 cmd.extend(["--add-dir", path])
             cmd.extend(["--approve-for-me", "--skip-git-repo-check", "--json", "-o", str(last_path), "-"])
             env = claude_env(None)
         else:
-            cmd = ["claude", "-p", "--model", cfg["reviewer_model"], "--effort", cfg["effort"],
+            cmd = ["claude", "-p", "--model", model, "--effort", cfg["effort"],
                    "--permission-mode", "auto", "--output-format", "stream-json", "--verbose"]
     pidfile = w.runs / f"{slug}.pid"
     # The shell outlives the run to remove its pidfile, so a finished run leaves none, and to
@@ -1019,7 +1054,7 @@ def spawn_run(w, url, brief):
             with w.launcher_locked():
                 log_path.touch()
                 run_id = launcher_command(launcher, "start", data={
-                    "tool": runner, "model": cfg["reviewer_model"], "effort": cfg["effort"],
+                    "tool": runner, "model": model, "effort": cfg["effort"],
                     "run_dir": cfg.get("run_dir", str(w.dir)), "brief": brief,
                     "log": str(log_path.resolve()), "last": str(last_path.resolve()),
                     "watch": w.name, "key": slug})
@@ -1099,7 +1134,7 @@ def cmd_list(a):
         cfg = w.config
         scheduled = schedule_status(w)
         running = sum(w.run_alive(f) for f in w.run_files())
-        print(f"{name}: reviewer {w.runner} {cfg['reviewer_model']}, {scheduled}, {running} run(s) in flight"
+        print(f"{name}: {reviewer_label(w.runner, cfg)}, {scheduled}, {running} run(s) in flight"
               + (f", account {', '.join(account_id(a) for a in claude_accounts(cfg))}" if w.runner == "claude" else ""))
         for line in SOURCE.describe(w, detail=False):
             print(line)
@@ -1178,19 +1213,29 @@ def cmd_account(a):
 def cmd_model(a):
     """Show or change the model and effort a watch's runs use. Runs already going keep theirs."""
     w = Watch(a.watch)
+    rereview_arg = getattr(a, "rereview_model", None)
     runner = runner_for_model(a.model) if a.model is not None else None
-    if a.model is None and a.effort is None:
+    if rereview_arg is not None and rereview_arg.lower() != "none":
+        runner_for_model(rereview_arg)
+    if a.model is None and a.effort is None and rereview_arg is None:
         cfg = w.load().config
-        print(f"watch {a.watch}: reviewer {w.runner} {cfg['reviewer_model']} at {cfg['effort']} effort")
+        print(f"watch {a.watch}: {reviewer_label(w.runner, cfg)} at {cfg['effort']} effort")
         return 0
     with w.locked() as w:
-        set_runner(w.config, runner if runner is not None else w.runner)
+        target_runner = runner if runner is not None else w.runner
+        rereview = w.config.get("rereview_model") if rereview_arg is None else rereview_arg
+        rereview = validate_rereview_model(target_runner, rereview)
+        set_runner(w.config, target_runner)
         if a.model:
             w.config["reviewer_model"] = a.model
         if a.effort:
             w.config["effort"] = a.effort
+        if rereview is None:
+            w.config.pop("rereview_model", None)
+        else:
+            w.config["rereview_model"] = rereview
         write_json(w.dir / "config.json", w.config)
-    print(f"watch {a.watch}: runs from now on use reviewer {w.runner} {w.config['reviewer_model']} at {w.config['effort']} effort")
+    print(f"watch {a.watch}: runs from now on use {reviewer_label(w.runner, w.config)} at {w.config['effort']} effort")
     return 0
 
 
@@ -1227,7 +1272,8 @@ def cmd_status(a, limit=15):
             print(str(e))
         for problem in w.account_problems:
             print(problem)
-    print(f"watch {w.name}: reviewer {w.runner} {cfg['reviewer_model']} ({cfg['effort']}), max {cfg['max_parallel']} runs, "
+    detail = f"{cfg['effort']}, re-reviews: {cfg['rereview_model']}" if cfg.get("rereview_model") else cfg["effort"]
+    print(f"watch {w.name}: reviewer {w.runner} {cfg['reviewer_model']} ({detail}), max {cfg['max_parallel']} runs, "
           f"{SOURCE.policy(w)}{schedule_status(w)}")
     for line in SOURCE.describe(w, detail=True):
         print(line)
@@ -1260,11 +1306,12 @@ def cmd_status(a, limit=15):
         run, done, fate = rec.get("last_run") or {}, rec.get("settled"), run_fate(w, url, rec)
         log = (w.dir / run.get("log", f"runs/{w.slug(url)}.jsonl")).resolve()
         log = os.path.relpath(log, logs_root)
+        model = f" on {run['model']}" if run.get("model") else ""
         if fate == "running":
-            running.append(f"{url}: started {run.get('started')} ({ago(run['started'], now)}) for {run.get('reason')}; "
+            running.append(f"{url}: started {run.get('started')} ({ago(run['started'], now)}) for {run.get('reason')}{model}; "
                            f"log {log}")
         elif fate == "ended" and (kept is None or url in kept):
-            ended.append(f"{url}: run started {run['started']} ended without settling; log {log}")
+            ended.append(f"{url}: run started {run['started']}{model} ended without settling; log {log}")
         elif fate == "settled":
             settled.append((done["at"], f"{url}: {done.get('verdict', 'settled')} at {done[SOURCE.version_field][:12]}, {done['at']}"
                             + (", recheck pending" if rec.get("recheck") else "")))
@@ -1527,6 +1574,9 @@ class CommandSource:
     def covers(self, spec, key):
         return True
 
+    def reviewed(self, rec):
+        return bool(rec.get("settled"))
+
     def preflight(self, w, row):
         """Raise ScanError (MissingToken for a posting token) to refuse starting a run for this row."""
 
@@ -1551,7 +1601,7 @@ def cmd_init(a):
                                      "max_items_per_run": a.max_items_per_run,
                                      "max_runs_per_day": a.max_runs_per_day, "max_attempts": a.max_attempts,
                                      **({"launcher": a.launcher} if a.launcher is not None else {})})
-    print(f"watch {w.name}: command source, reviewer {config['runner']} {config['reviewer_model']} at {a.effort} effort, state in {w.dir}")
+    print(f"watch {w.name}: command source, {reviewer_label(config['runner'], config)} at {a.effort} effort, state in {w.dir}")
     return 0
 
 
@@ -1609,6 +1659,7 @@ def main(argv=None):
     i.add_argument("--max-attempts", type=positive)
     i.add_argument("--max-parallel", type=positive, default=1)
     i.add_argument("--reviewer-model")
+    i.add_argument("--rereview-model")
     i.add_argument("--effort", choices=["low", "medium", "high", "xhigh", "max"], default="medium")
     t = sub.add_parser("tick")
     t.add_argument("watch")
@@ -1637,6 +1688,7 @@ def main(argv=None):
     mod.add_argument("watch")
     mod.add_argument("model", nargs="?")
     mod.add_argument("--effort", choices=["low", "medium", "high", "xhigh", "max"])
+    mod.add_argument("--rereview-model")
     acc = sub.add_parser("account")
     acc.add_argument("watch")
     acc.add_argument("config", nargs="*", metavar="ACCOUNT")

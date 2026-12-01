@@ -2,7 +2,7 @@
 """Drive a review-scan watch without a long-running agent session.
 
   review-scan init <watch> --target SPEC... [--filter SPEC=TEXT]... [--token SPEC=ENV_VAR]...
-                   [--reviewer-model MODEL] [--effort LEVEL]
+                   [--reviewer-model MODEL] [--rereview-model MODEL] [--effort LEVEL]
                    --own LOGIN... [--max-parallel N] [--dormant-days N]
   review-scan tick <watch> [--full] [--only PR_URL] [--dry-run]
   review-scan pause <watch>
@@ -14,7 +14,7 @@
   review-scan list
   review-scan status [<watch>]
   review-scan account <watch> [ACCOUNT ...]
-  review-scan model <watch> [MODEL] [--effort LEVEL]
+  review-scan model <watch> [MODEL] [--effort LEVEL] [--rereview-model MODEL|none]
   review-scan install <watch> [--interval SECONDS]
   review-scan uninstall <watch>
 
@@ -23,6 +23,8 @@ starts a fresh `claude -p` or `codex exec` run, on the watch's reviewer model, f
 since a run last settled it: a new head, new activity, or a recheck someone asked for.
 The model selects the CLI: Claude IDs and opus/sonnet/haiku aliases use Claude;
 gpt-*, codex/codex-* and o-series IDs use Codex. Unknown model names are rejected.
+An optional `--rereview-model` (same runner; `none` clears it) is used when a PR already has a
+settled record in the watch state, while first reviews keep using the reviewer model.
 A PR that has not changed costs nothing: no agent runs. The run follows the review-scan skill's
 *One run reviews one PR* and ends with `settle`, which records the PR's state only when
 nothing but our own posts landed while the run was working, and only once the PR shows
@@ -272,7 +274,7 @@ def cmd_init(a):
     config = engine.initialize_watch(w, a, {
         "targets": [{"spec": t, "filter": filters.get(t), "token": tokens.get(t)} for t in a.target],
         "own": a.own, "dormant_days": a.dormant_days})
-    print(f"watch {a.watch}: {len(a.target)} target(s), reviewer {config['runner']} {config['reviewer_model']} at {a.effort} effort, state in {w.dir}")
+    print(f"watch {a.watch}: {len(a.target)} target(s), {engine.reviewer_label(config['runner'], config)} at {a.effort} effort, state in {w.dir}")
     return 0
 
 
@@ -734,6 +736,10 @@ class PRSource:
     def covers(self, spec, key):
         return covers(spec, key)
 
+    def reviewed(self, rec):
+        settled = rec.get("settled")
+        return bool(settled) and settled.get("verdict") != "outside-filter"
+
     def preflight(self, w, row):
         variable = posting_variable(row)
         token = os.environ.get(variable)
@@ -803,6 +809,7 @@ def main(argv=None):
     i.add_argument("--token", action="append",
                    help="SPEC=ENV_VAR: the variable holding this target's posting token, when the default reviewer-bot one can't post there")
     i.add_argument("--reviewer-model", help="model selects Claude or Codex automatically (default: opus; existing watches keep their model)")
+    i.add_argument("--rereview-model", help="optional same-runner model for re-reviews of PRs already settled by this watch (`none` clears it; existing watches keep theirs)")
     i.add_argument("--effort", default="medium", choices=["low", "medium", "high", "xhigh", "max"])
     i.add_argument("--own", action="append", required=True,
                    help="an account that posts as you: your default account and the reviewer bot (repeat)")
@@ -839,6 +846,7 @@ def main(argv=None):
     mod.add_argument("watch")
     mod.add_argument("model", nargs="?", help="e.g. opus, sonnet, gpt-6-astra or a full model id; selects the CLI automatically")
     mod.add_argument("--effort", choices=["low", "medium", "high", "xhigh", "max"])
+    mod.add_argument("--rereview-model", help="optional same-runner model for re-reviews of settled PRs (`none` clears it)")
     acc = sub.add_parser("account", help="show or switch the Claude account the watch's runs use")
     acc.add_argument("watch")
     acc.add_argument("config", nargs="*", metavar="ACCOUNT", help="priority order: default, config directories, or token files")

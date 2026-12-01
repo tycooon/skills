@@ -87,7 +87,7 @@ class WatchCase(unittest.TestCase):
         with patch.object(self.aw, 'spawn_run', side_effect=spawn or self.spawn):
             return self.cli('tick', 'work', *flags)
 
-    def spawn(self, w, key, brief):
+    def spawn(self, w, key, brief, model=None):
         self.started.append((key, brief))
         (w.runs / f"{w.slug(key)}.pid").write_text('4242 start')
 
@@ -1049,6 +1049,46 @@ elif verb == 'status':
         self.assertEqual(result[0], 0, result)
         data, = self.launcher_calls('start')
         self.assertEqual((data['tool'], data['model'], data['effort']), ('codex', 'gpt-6-astra', 'high'))
+
+    def test_rereview_model_batch_and_launcher_json(self):
+        self.launcher(statuses=['succeeded', 'succeeded', 'succeeded'])
+        self.assertEqual(self.init('--launcher', json.dumps(self.launcher_argv),
+                                   '--reviewer-model', 'opus', '--rereview-model', 'sonnet',
+                                   '--max-items-per-run', '2')[0], 0)
+        self.settings['items'] = [item('one', 'v1'), item('two', 'v1')]
+        self.write()
+
+        # First run: neither item settled -> reviewer_model (opus).
+        self.assertEqual(self.cli('tick', 'work')[0], 0)
+        self.assertEqual(self.launcher_calls('start')[-1]['model'], 'opus')
+        self.assertEqual(self.state()['one']['last_run']['model'], 'opus')
+        self.assertEqual(self.state()['two']['last_run']['model'], 'opus')
+
+        # Settle only `one`, bump its fingerprint -> mixed batch still uses reviewer_model (opus).
+        self.assertEqual(self.cli('settle', 'work', 'one', '--fingerprint', 'v1', '--verdict', 'done')[0], 0)
+        self.settings['items'] = [item('one', 'v2'), item('two', 'v1')]
+        self.write()
+        self.assertEqual(self.cli('tick', 'work')[0], 0)
+        self.assertEqual(self.launcher_calls('start')[-1]['model'], 'opus')
+        self.assertEqual(self.state()['one']['last_run']['model'], 'opus')
+        self.assertEqual(self.state()['two']['last_run']['model'], 'opus')
+
+        # Settle both, bump both -> every item settled -> rereview_model (sonnet).
+        self.assertEqual(self.cli('settle', 'work', 'one', '--fingerprint', 'v2', '--verdict', 'done')[0], 0)
+        self.assertEqual(self.cli('settle', 'work', 'two', '--fingerprint', 'v1', '--verdict', 'done')[0], 0)
+        self.settings['items'] = [item('one', 'v3'), item('two', 'v2')]
+        self.write()
+        self.assertEqual(self.cli('tick', 'work')[0], 0)
+        self.assertEqual(self.launcher_calls('start')[-1]['model'], 'sonnet')
+        self.assertEqual(self.state()['one']['last_run']['model'], 'sonnet')
+        self.assertEqual(self.state()['two']['last_run']['model'], 'sonnet')
+
+        # Re-running init without --rereview-model keeps sonnet; model --rereview-model none clears it.
+        self.assertEqual(self.cli('init', 'work', '--source-cmd', self.cmd, '--run-dir', str(self.root),
+                                  '--launcher', json.dumps(self.launcher_argv))[0], 0)
+        self.assertEqual(self.aw.Watch('work').load().config['rereview_model'], 'sonnet')
+        self.assertEqual(self.cli('model', 'work', '--rereview-model', 'none')[0], 0)
+        self.assertNotIn('rereview_model', self.aw.Watch('work').load().config)
 
     def test_launcher_scripted_statuses_release_run(self):
         w = self.launcher(statuses=['running', 'succeeded'])
