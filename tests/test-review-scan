@@ -30,6 +30,7 @@ def load_module():
 
 rs = load_module()
 REAL_POSTING_LOGIN = rs.posting_login
+REAL_ACTIVITY_SINCE = rs.activity_since
 A, B = "a" * 40, "b" * 40
 PR1 = "https://github.com/acme/app/pull/1"
 PR2 = "https://github.com/acme/app/pull/2"
@@ -654,7 +655,7 @@ class NamedPr(Base):
 
 
 class Wait(unittest.TestCase):
-    def run_wait(self, *reads, after=RECENT, url=PR1):
+    def run_wait(self, *reads, after=RECENT, url=PR1, own=(), activities=None):
         now = rs.parse_time(RECENT)
         elapsed = 0
         delays = []
@@ -667,8 +668,16 @@ class Wait(unittest.TestCase):
         argv = ["wait", url, "--head", A]
         if after is not None:
             argv += ["--after", after]
+        for login in own:
+            argv += ["--own", login]
         out, err = io.StringIO(), io.StringIO()
+        activity_ctx = (
+            patch.object(rs, "activity_since", side_effect=activities)
+            if activities is not None
+            else patch.object(rs, "activity_since", side_effect=AssertionError("unexpected activity_since read"))
+        )
         with patch.object(rs, "list_target", side_effect=reads) as listing, \
+             activity_ctx as activity, \
              patch.object(rs.engine, "Watch", side_effect=AssertionError("wait accessed watch state")), \
              patch.object(rs.engine, "now_utc", return_value=now), \
              patch.object(rs.time, "monotonic", side_effect=lambda: elapsed), \
@@ -678,6 +687,9 @@ class Wait(unittest.TestCase):
         self.assertEqual(listing.call_count, len(reads))
         for call in listing.call_args_list:
             self.assertEqual(call.args, (url,))
+        if isinstance(activities, (list, tuple)):
+            self.assertEqual(activity.call_count, len(activities))
+        self.assertLessEqual(len(out.getvalue().splitlines()), 1)
         return code, (out.getvalue() or err.getvalue()).strip(), delays
 
     def test_new_head_is_owed(self):
@@ -740,6 +752,138 @@ class Wait(unittest.TestCase):
             with self.subTest(after=after, url=url):
                 code, _, delays = self.run_wait(after=after, url=url)
                 self.assertEqual((code, delays), (2, []))
+
+    def test_own_activity_passes_over_until_someone_else_posts(self):
+        own_at, alice_at = "2026-10-23T10:00:05Z", "2026-10-23T10:01:05Z"
+        seen = []
+
+        def read_activity(url, since):
+            seen.append((url, since))
+            return [act(updated=own_at, authors=("bot",)), act(updated=alice_at, authors=("alice",))][len(seen) - 1]
+
+        code, line, delays = self.run_wait(
+            [row(PR1, updated=own_at)], [row(PR1, updated=alice_at)],
+            own=("bot",), activities=read_activity,
+        )
+        self.assertEqual((code, delays), (0, [60]))
+        self.assertEqual(line, f"owed: {PR1}: activity at {alice_at}; activity {alice_at}")
+        self.assertEqual(seen, [(PR1, rs.parse_time(RECENT)), (PR1, rs.parse_time(own_at))])
+
+    def test_own_and_other_posts_are_owed(self):
+        updated = "2026-10-23T10:00:05Z"
+        code, line, delays = self.run_wait(
+            [row(PR1, updated=updated)],
+            own=("bot",), activities=[act(updated=updated, authors=("bot", "alice"))],
+        )
+        self.assertEqual((code, delays), (0, []))
+        self.assertEqual(line, f"owed: {PR1}: activity at {updated}; activity {updated}")
+
+    def test_own_with_no_posts_is_owed(self):
+        updated = "2026-10-23T10:00:05Z"
+        code, line, delays = self.run_wait(
+            [row(PR1, updated=updated)],
+            own=("bot",), activities=[act(updated=updated, authors=())],
+        )
+        self.assertEqual((code, delays), (0, []))
+        self.assertEqual(line, f"owed: {PR1}: activity at {updated}; activity {updated}")
+
+    def test_own_with_new_head_is_owed(self):
+        updated = "2026-10-23T10:00:05Z"
+        code, line, delays = self.run_wait([row(PR1, head=B, updated=updated)], own=("bot",))
+        self.assertEqual((code, delays), (0, []))
+        self.assertEqual(line, f"owed: {PR1}: new head {B[:12]} (settled at {A[:12]}); activity {updated}")
+
+    def test_without_own_bot_posts_are_owed(self):
+        updated = "2026-10-23T10:00:05Z"
+        code, line, delays = self.run_wait([row(PR1, updated=updated)])
+        self.assertEqual((code, delays), (0, []))
+        self.assertEqual(line, f"owed: {PR1}: activity at {updated}; activity {updated}")
+
+    def test_own_matches_case_and_bot_suffix(self):
+        own_at, alice_at = "2026-10-23T10:00:05Z", "2026-10-23T10:01:05Z"
+        code, line, delays = self.run_wait(
+            [row(PR1, updated=own_at)], [row(PR1, updated=alice_at)],
+            own=("Review-Bot",),
+            activities=[act(updated=own_at, authors=("review-bot[bot]",)), act(updated=alice_at, authors=("alice",))],
+        )
+        self.assertEqual((code, delays), (0, [60]))
+        self.assertEqual(line, f"owed: {PR1}: activity at {alice_at}; activity {alice_at}")
+
+    def test_passed_over_own_activity_advances_printed_mark(self):
+        own_at = "2026-10-23T10:00:05Z"
+        unchanged = [row(PR1, updated=own_at)]
+        code, line, _ = self.run_wait(
+            *([unchanged] * 122),
+            own=("bot",), activities=[act(updated=own_at, authors=("bot",))],
+        )
+        self.assertEqual(code, 13)
+        self.assertEqual(line, f"quiet: no change on {PR1} for 4h; activity {own_at}")
+
+        code, line, delays = self.run_wait(
+            [row(PR1, updated=own_at)], [row(PR1, head=B, updated=own_at)],
+            own=("bot",), activities=[act(updated=own_at, authors=("bot",))],
+        )
+        self.assertEqual((code, delays), (0, [60]))
+        self.assertEqual(line, f"owed: {PR1}: new head {B[:12]} (settled at {A[:12]}); activity {own_at}")
+
+    def test_own_activity_on_gitlab_mr_does_not_end_wait(self):
+        mr_url = "https://gitlab.com/acme/app/-/merge_requests/7"
+        own_at, alice_at = "2026-10-23T10:00:05Z", "2026-10-23T10:01:05Z"
+        bot_note = {"system": False, "created_at": own_at, "author": {"username": "bot"}, "body": "LGTM", "type": None}
+        alice_note = {"system": False, "created_at": alice_at, "author": {"username": "alice"}, "body": "thanks", "type": None}
+        reads = [
+            (own_at, [bot_note]),
+            (alice_at, [alice_note, bot_note]),
+        ]
+        state = {"index": -1}
+
+        def fake_list(url):
+            self.assertEqual(url, mr_url)
+            state["index"] += 1
+            updated_at, _ = reads[state["index"]]
+            return [row(mr_url, updated=updated_at)]
+
+        def fake_glab_api(host, path):
+            self.assertEqual(host, "gitlab.com")
+            updated_at, notes = reads[state["index"]]
+            if path.endswith("/merge_requests/7"):
+                return {"sha": A, "updated_at": updated_at}
+            if "/notes?" in path:
+                return notes
+            raise AssertionError(f"unexpected glab_api path: {path}")
+
+        now = rs.parse_time(RECENT)
+        elapsed, delays = 0, []
+
+        def sleep(seconds):
+            nonlocal elapsed
+            delays.append(seconds)
+            elapsed += seconds
+
+        out, err = io.StringIO(), io.StringIO()
+        with patch.object(rs, "list_target", side_effect=fake_list), \
+             patch.object(rs, "activity_since", side_effect=REAL_ACTIVITY_SINCE), \
+             patch.object(rs, "glab_api", side_effect=fake_glab_api), \
+             patch.object(rs, "glab_paged", return_value=[]), \
+             patch.object(rs.engine, "Watch", side_effect=AssertionError("wait accessed watch state")), \
+             patch.object(rs.engine, "now_utc", return_value=now), \
+             patch.object(rs.time, "monotonic", side_effect=lambda: elapsed), \
+             patch.object(rs.time, "sleep", side_effect=sleep), \
+             contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = rs.main(["wait", mr_url, "--head", A, "--after", RECENT, "--own", "bot"])
+        self.assertEqual((code, delays), (0, [60]))
+        self.assertEqual(out.getvalue().strip(), f"owed: {mr_url}: activity at {alice_at}; activity {alice_at}")
+
+    def test_failed_activity_read_counts_as_failed_read(self):
+        updated = "2026-10-23T10:00:05Z"
+        moved = [row(PR1, updated=updated)]
+        code, line, delays = self.run_wait(
+            *([moved] * 6),
+            own=("bot",), activities=[rs.ScanError("graphql failed")] * 6,
+        )
+        self.assertEqual(code, 2)
+        self.assertEqual(line, f"error: could not read {PR1} 6 times in a row: graphql failed")
+        self.assertEqual(delays, [60, 60, 120, 120, 120])
 
 
 class Spawn(Base):
