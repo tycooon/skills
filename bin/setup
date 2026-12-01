@@ -41,12 +41,12 @@ while [ -L "$source" ]; do
 done
 repo_root="$(cd -P "$(dirname "$source")/.." && pwd)"
 
-# One skills directory per agent runtime.
+# One skills directory per agent runtime. opencode is not listed: it discovers
+# ~/.claude/skills itself, so a copy of its own would only duplicate every skill.
 targets=(
   "$HOME/.claude/skills"
   "$HOME/.codex/skills"
   "$HOME/.zcode/skills"
-  "$HOME/.opencode/skills"
   "$HOME/.gemini/config/skills"
 )
 
