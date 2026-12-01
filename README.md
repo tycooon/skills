@@ -3,7 +3,7 @@
 This repo holds agent skills (one folder per skill, each with a `SKILL.md`) and the four helper tools those skills call.
 
 - [`review-loop`](review-loop/SKILL.md) keeps reviewing one PR or MR in the current session as it changes.
-- [`rfc-review`](rfc-review/SKILL.md) reviews an RFC from the problem up: it measures the problem, tests the chosen path against it and offers a smaller one when it fits.
+- [`rfc-review`](rfc-review/SKILL.md) reviews an RFC from the problem up: it measures the problem, tests the chosen path against it and settles any change to the plan with the owner before posting it.
 
 Run `bin/setup` to copy the skills into the Claude, Codex, ZCODE and Gemini skills directories and install executable copies of the four tools in `~/.claude/bin`. OpenCode has no directory of its own: it reads `~/.claude/skills` directly. `--cloud` is accepted for cloud environments and runs the same install.
 
