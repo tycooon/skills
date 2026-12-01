@@ -60,6 +60,15 @@ def ready_pr(**overrides):
     return pr
 
 
+MERGE_COMMIT = "e" * 40
+
+
+def merged_pr(**overrides):
+    pr = ready_pr(state="MERGED", **overrides)
+    pr["mergeCommit"] = {"oid": MERGE_COMMIT}
+    return pr
+
+
 def finding_thread(review_id, path, state="APPROVED", answered=True, opener="review-bot", line=40, body=""):
     """A thread a review opened on `line`; answered means the author replied after it."""
     last = "author" if answered else opener
@@ -457,13 +466,29 @@ class NonBlocking(unittest.TestCase):
         self.assertIn("0 unresolved threads", reasons)
 
 
+class MergeFake:
+    """Stands in for w.gh on the merge call, recording every command it is given."""
+
+    def __init__(self, returncode=0, stdout="", stderr=""):
+        self.returncode, self.stdout, self.stderr, self.calls = returncode, stdout, stderr, []
+
+    def __call__(self, args, stdin=None):
+        self.calls.append(args)
+        return subprocess.CompletedProcess(["gh", *args], self.returncode, self.stdout, self.stderr)
+
+    @property
+    def merge_calls(self):
+        return [call for call in self.calls if call[:2] == ["pr", "merge"]]
+
+
 class Loop(unittest.TestCase):
     def run_main(self, reads, args=(), clock_step=0, workflows=1, runs=1, head=(), recent_checks=1, url=URL,
-                 start="2026-10-15T10:00:00Z", stderr=None):
+                 start="2026-10-15T10:00:00Z", stderr=None, gh=None):
         """Feeds main() one PR per read; each sleep advances the fake clock by its wait plus clock_step.
         workflows and runs are what the Actions API reports for the repository and the head,
         recent_checks how many recent heads carry checks;
-        head yields head_runs' (active, failed, oldest) per call, by default an hour-old green run."""
+        head yields head_runs' (active, failed, oldest) per call, by default an hour-old green run.
+        gh, when given, stands in for the host calls that are not PR reads, such as a merge."""
         reads = iter(reads)
         clock = [w.ts(start)]
         waits = []
@@ -479,19 +504,21 @@ class Loop(unittest.TestCase):
             clock[0] += seconds + clock_step
 
         head = iter(head)
-        originals = w.read_pr, w.workflow_count, w.recent_checks, w.workflow_runs, w.head_runs, w.gl_read_mr
+        originals = w.read_pr, w.workflow_count, w.recent_checks, w.workflow_runs, w.head_runs, w.gl_read_mr, w.gh
         w.read_pr = read_pr
         w.gl_read_mr = read_pr
         w.workflow_count = lambda *_: workflows
         w.recent_checks = lambda *_: recent_checks
         w.workflow_runs = lambda *_: runs
         w.head_runs = lambda *_: next(head, ([], [], w.ts("2026-10-15T09:00:00Z")))
+        if gh is not None:
+            w.gh = gh
         out = io.StringIO()
         try:
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(stderr if stderr is not None else io.StringIO()):
                 code = w.main([url, *args], now=lambda: clock[0], sleep=sleep)
         finally:
-            w.read_pr, w.workflow_count, w.recent_checks, w.workflow_runs, w.head_runs, w.gl_read_mr = originals
+            w.read_pr, w.workflow_count, w.recent_checks, w.workflow_runs, w.head_runs, w.gl_read_mr, w.gh = originals
         return code, out.getvalue(), waits
 
     def test_an_owed_thread_on_the_first_read_wakes_both_modes(self):
@@ -798,6 +825,118 @@ class Loop(unittest.TestCase):
     def test_merged_and_closed(self):
         self.assertEqual(self.run_main([ready_pr(state="MERGED")])[0], 10)
         self.assertEqual(self.run_main([ready_pr(state="CLOSED")])[0], 11)
+
+    def test_merge_on_ready_uses_the_head_guard_and_confirms(self):
+        fake = MergeFake()
+        code, out, waits = self.run_main([ready_pr(), ready_pr(), merged_pr()], args=["--merge"], gh=fake)
+        self.assertEqual(code, 10, out)
+        self.assertEqual(fake.merge_calls, [["pr", "merge", URL, "--squash", "--match-head-commit", HEAD]])
+        self.assertEqual(out, f"merged: {URL} at {HEAD} as {MERGE_COMMIT}\n")
+        self.assertEqual(waits, [])
+
+    def test_merge_method_selects_the_host_flag(self):
+        for method, flag in (("merge", "--merge"), ("rebase", "--rebase")):
+            with self.subTest(method=method):
+                fake = MergeFake()
+                code, out, _ = self.run_main([ready_pr(), ready_pr(), merged_pr()],
+                                             args=["--merge", "--merge-method", method], gh=fake)
+                self.assertEqual(code, 10, out)
+                self.assertEqual(fake.merge_calls, [["pr", "merge", URL, flag, "--match-head-commit", HEAD]])
+
+    def test_merge_never_runs_on_a_non_ready_exit(self):
+        red = ready_pr(reviews={"totalCount": 0, "nodes": []})
+        red["commits"]["nodes"][0]["commit"]["statusCheckRollup"] = {"contexts": {"nodes": [check("test", conclusion="FAILURE")]}}
+        waiting = ready_pr(reviews={"totalCount": 0, "nodes": []})
+        landed = ready_pr(reviews={"totalCount": 1, "nodes": [review("review-bot", "COMMENTED", "AI reviewer: Claude.")]},
+                          reviewThreads={"totalCount": 1, "nodes": [{"isResolved": False}]})
+        conflict = ready_pr(mergeable="CONFLICTING", mergeStateStatus="DIRTY")
+        for reads, expected in (([red], 16), ([waiting, landed], 14), ([waiting, conflict], 15)):
+            with self.subTest(expected=expected):
+                fake = MergeFake()
+                code, out, _ = self.run_main(reads, args=["--merge"], gh=fake)
+                self.assertEqual(code, expected, out)
+                self.assertEqual(fake.merge_calls, [])
+
+    def test_merge_recheck_refuses_a_moved_head_or_an_rfc_title(self):
+        for recheck, expected in ((ready_pr(headRefOid=OLD), "head moved"),
+                                  (ready_pr(title="[RFC] Redesign the waiter"), "[RFC]")):
+            with self.subTest(expected=expected):
+                fake = MergeFake()
+                code, out, _ = self.run_main([ready_pr(), recheck], args=["--merge"], gh=fake)
+                self.assertEqual(code, 17, out)
+                self.assertIn(expected, out)
+                self.assertEqual(fake.merge_calls, [])
+
+    def test_a_refused_merge_is_reported_once_and_not_retried(self):
+        fake = MergeFake(returncode=1, stderr="Pull request is not mergeable")
+        code, out, waits = self.run_main([ready_pr(), ready_pr()], args=["--merge"], gh=fake)
+        self.assertEqual(code, 17, out)
+        self.assertIn("Pull request is not mergeable", out)
+        self.assertEqual(len(fake.merge_calls), 1)
+        self.assertEqual(waits, [])
+        self.assertRegex(out.strip(), r"; activity \S+$")
+
+    def test_an_accepted_merge_that_never_reads_merged_is_unconfirmed(self):
+        fake = MergeFake()
+        reads = [ready_pr(), ready_pr()] + [ready_pr()] * w.MERGE_CONFIRM_READS
+        code, out, _ = self.run_main(reads, args=["--merge"], gh=fake)
+        self.assertEqual(code, 18, out)
+        self.assertTrue(out.startswith("merge unconfirmed:"), out)
+        self.assertEqual(len(fake.merge_calls), 1)
+
+    def test_merge_recheck_reports_merged_or_closed_without_merging(self):
+        for state, expected in (("MERGED", 10), ("CLOSED", 11)):
+            with self.subTest(state=state):
+                fake = MergeFake()
+                code, out, _ = self.run_main([ready_pr(), ready_pr(state=state)], args=["--merge"], gh=fake)
+                self.assertEqual(code, expected, out)
+                self.assertEqual(fake.merge_calls, [])
+
+    def test_gitlab_merge_uses_the_head_guard(self):
+        calls = []
+        original = w.glab_mr_merge
+
+        def merge(host, project, iid, head, method):
+            calls.append((host, project, iid, head, method))
+            return subprocess.CompletedProcess([], 0, "", "")
+
+        w.glab_mr_merge = merge
+        try:
+            code, out, waits = self.run_main(
+                [gl_pr(), gl_pr(), gl_pr(state="merged", merge_commit_sha=MERGE_COMMIT)],
+                url=GL_URL, args=["--merge"])
+        finally:
+            w.glab_mr_merge = original
+        self.assertEqual(code, 10, out)
+        self.assertEqual(out, f"merged: {GL_URL} at {HEAD} as {MERGE_COMMIT}\n")
+        self.assertEqual(calls, [("gitlab.example.com", "grp/app", 7, HEAD, "squash")])
+        self.assertEqual(waits, [])
+
+    def test_gitlab_merge_command_pins_the_head_and_method(self):
+        calls = []
+        original = w.subprocess.run
+
+        def run(args, **kwargs):
+            calls.append(args)
+            return subprocess.CompletedProcess(args, 0, "", "")
+
+        w.subprocess.run = run
+        try:
+            w.glab_mr_merge("gitlab.example.com", "grp/app", 7, HEAD, "merge")
+            w.glab_mr_merge("gitlab.example.com", "grp/app", 7, HEAD, "rebase")
+        finally:
+            w.subprocess.run = original
+        base = ["glab", "mr", "merge", "7", "--repo", "https://gitlab.example.com/grp/app",
+                "--sha", HEAD, "--yes", "--auto-merge=false"]
+        self.assertEqual(calls, [base, base + ["--rebase"]])
+
+    def test_merge_with_until_review_is_a_usage_error(self):
+        err = io.StringIO()
+        code, out, waits = self.run_main([], args=["--merge", "--until-review"], stderr=err)
+        self.assertEqual(code, 2)
+        self.assertEqual(out, "")
+        self.assertEqual(waits, [])
+        self.assertIn("--until-review", err.getvalue())
 
     def test_head_change(self):
         moved = ready_pr(headRefOid="c" * 40, reviewThreads={"nodes": [{"isResolved": False}]})
