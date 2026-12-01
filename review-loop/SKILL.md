@@ -17,7 +17,9 @@ Run one [review-pr](../review-pr/SKILL.md) pass in full, including *Re-reviewing
 
 ## Wait for a change
 
-Run `~/.claude/bin/review-scan wait <url> --head <head> --after <activity mark>` as one background command. In Claude Code, use `run_in_background` so the exit re-invokes this session. Pass the mark the round started from: the previous waiter's exit line, or for the first round your own PR read before reviewing. Never re-read the PR after the round's own posts or thread resolutions to take a fresher mark: a reply that landed in between would fold into it and never wake the waiter. Your own posts then wake one extra round, which review-pr's coverage and last-commenter checks settle without a post, and its exit line gives the next mark. Always take the mark from the PR, never a typed time.
+Run `~/.claude/bin/review-scan wait <url> --head <head> --after <activity mark> --own <login>` as one background command. In Claude Code, use `run_in_background` so the exit re-invokes this session. `--own` names the account your review posts from; repeat it for each account that posts as you. The waiter then passes over activity made up only of those accounts' posts, so the round's own review and replies don't wake it. A round that only resolves threads, or resolves them after its last post, leaves activity past the last post that the waiter can't attribute, so it still wakes one extra round. Leave `--own` out when you post from the same account as the PR's author: the waiter can't tell your posts from theirs, so your own posts wake one extra round, which review-pr's coverage and last-commenter checks settle without a post.
+
+Pass the mark the round started from: the previous waiter's exit line, or for the first round your own PR read before reviewing. Never re-read the PR after the round's own posts or thread resolutions to take a fresher mark: a reply that landed in between would fold into it and never wake the waiter. Always take the mark from the PR, never a typed time.
 
 Keep one waiter per PR. Stop the previous one before arming another, and say you are waiting only after arming it. Use no `ScheduleWakeup` or `CronCreate` for this loop.
 

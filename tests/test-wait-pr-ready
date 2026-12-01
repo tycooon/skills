@@ -938,6 +938,84 @@ class Loop(unittest.TestCase):
         self.assertEqual(waits, [])
         self.assertIn("--until-review", err.getvalue())
 
+    def test_merge_rfc_without_merge_is_a_usage_error(self):
+        err = io.StringIO()
+        code, out, waits = self.run_main([], args=["--merge-rfc"], stderr=err)
+        self.assertEqual(code, 2)
+        self.assertEqual(out, "")
+        self.assertEqual(waits, [])
+        self.assertIn("--merge", err.getvalue())
+
+    def test_merge_refuses_rfc_title_without_merge_rfc_flag(self):
+        rfc = ready_pr(title="[RFC] Redesign the waiter")
+        fake = MergeFake()
+        code, out, _ = self.run_main([rfc, rfc], args=["--merge"], gh=fake)
+        self.assertEqual(code, 17, out)
+        self.assertIn("it is titled [RFC]; only the owner merges it", out)
+        self.assertNotIn("--merge-rfc", out)
+        self.assertEqual(fake.merge_calls, [])
+
+    def test_merge_rfc_merges_ready_rfc_with_head_guard(self):
+        rfc = ready_pr(title="[RFC] Redesign the waiter")
+        fake = MergeFake()
+        code, out, waits = self.run_main([rfc, rfc, merged_pr(title="[RFC] Redesign the waiter")],
+                                         args=["--merge", "--merge-rfc"], gh=fake)
+        self.assertEqual(code, 10, out)
+        self.assertEqual(fake.merge_calls, [["pr", "merge", URL, "--squash", "--match-head-commit", HEAD]])
+        self.assertEqual(out, f"merged: {URL} at {HEAD} as {MERGE_COMMIT}\n")
+        self.assertEqual(waits, [])
+
+    def test_merge_rfc_merges_non_rfc_pr_normally(self):
+        fake = MergeFake()
+        code, out, waits = self.run_main([ready_pr(), ready_pr(), merged_pr()],
+                                         args=["--merge", "--merge-rfc"], gh=fake)
+        self.assertEqual(code, 10, out)
+        self.assertEqual(fake.merge_calls, [["pr", "merge", URL, "--squash", "--match-head-commit", HEAD]])
+        self.assertEqual(out, f"merged: {URL} at {HEAD} as {MERGE_COMMIT}\n")
+        self.assertEqual(waits, [])
+
+    def test_merge_rfc_still_refuses_when_head_moved_before_merge(self):
+        rfc = ready_pr(title="[RFC] Redesign the waiter")
+        moved = ready_pr(title="[RFC] Redesign the waiter", headRefOid=OLD)
+        fake = MergeFake()
+        code, out, _ = self.run_main([rfc, moved], args=["--merge", "--merge-rfc"], gh=fake)
+        self.assertEqual(code, 17, out)
+        self.assertIn(f"head moved to {OLD}", out)
+        self.assertEqual(fake.merge_calls, [])
+
+    def test_merge_rfc_keeps_waiting_and_never_merges_while_unready(self):
+        open_thread = ready_pr(title="[RFC] Redesign the waiter",
+                               reviewThreads={"totalCount": 1, "nodes": [{"isResolved": False}]})
+        no_approval = ready_pr(title="[RFC] Redesign the waiter", reviews={"totalCount": 0, "nodes": []})
+        for name, pr in (("open_thread", open_thread), ("no_approval", no_approval)):
+            with self.subTest(case=name):
+                fake = MergeFake()
+                code, out, waits = self.run_main([pr] * 130, args=["--merge", "--merge-rfc"], gh=fake)
+                self.assertEqual(code, 13, out)
+                self.assertGreaterEqual(sum(waits), w.QUIET_LIMIT)
+                self.assertEqual(fake.merge_calls, [])
+
+    def test_gitlab_merge_rfc_merges_ready_rfc_with_head_guard(self):
+        calls = []
+        original = w.glab_mr_merge
+
+        def merge(host, project, iid, head, method):
+            calls.append((host, project, iid, head, method))
+            return subprocess.CompletedProcess([], 0, "", "")
+
+        w.glab_mr_merge = merge
+        try:
+            rfc = gl_pr(title="[RFC] Redesign the waiter")
+            code, out, waits = self.run_main(
+                [rfc, rfc, gl_pr(title="[RFC] Redesign the waiter", state="merged", merge_commit_sha=MERGE_COMMIT)],
+                url=GL_URL, args=["--merge", "--merge-rfc"])
+        finally:
+            w.glab_mr_merge = original
+        self.assertEqual(code, 10, out)
+        self.assertEqual(out, f"merged: {GL_URL} at {HEAD} as {MERGE_COMMIT}\n")
+        self.assertEqual(calls, [("gitlab.example.com", "grp/app", 7, HEAD, "squash")])
+        self.assertEqual(waits, [])
+
     def test_head_change(self):
         moved = ready_pr(headRefOid="c" * 40, reviewThreads={"nodes": [{"isResolved": False}]})
         waiting = ready_pr(reviewThreads={"nodes": [{"isResolved": False}]})
