@@ -874,6 +874,23 @@ class Loop(unittest.TestCase):
         self.assertIn("Pull request is not mergeable", out)
         self.assertEqual(len(fake.merge_calls), 1)
         self.assertEqual(waits, [])
+        self.assertRegex(out.strip(), r"; activity \S+$")
+
+    def test_an_accepted_merge_that_never_reads_merged_is_unconfirmed(self):
+        fake = MergeFake()
+        reads = [ready_pr(), ready_pr()] + [ready_pr()] * w.MERGE_CONFIRM_READS
+        code, out, _ = self.run_main(reads, args=["--merge"], gh=fake)
+        self.assertEqual(code, 18, out)
+        self.assertTrue(out.startswith("merge unconfirmed:"), out)
+        self.assertEqual(len(fake.merge_calls), 1)
+
+    def test_merge_recheck_reports_merged_or_closed_without_merging(self):
+        for state, expected in (("MERGED", 10), ("CLOSED", 11)):
+            with self.subTest(state=state):
+                fake = MergeFake()
+                code, out, _ = self.run_main([ready_pr(), ready_pr(state=state)], args=["--merge"], gh=fake)
+                self.assertEqual(code, expected, out)
+                self.assertEqual(fake.merge_calls, [])
 
     def test_gitlab_merge_uses_the_head_guard(self):
         calls = []

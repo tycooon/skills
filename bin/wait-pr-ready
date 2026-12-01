@@ -57,7 +57,11 @@ Exit codes:
   17 --merge was refused: the recheck just before merging no longer found the PR
      open and ready on the watched head (the head moved, it closed, it gained a
      finding, or its title carries [RFC]), or the host refused the merge. Nothing
-     is retried; the line names the reason
+     is retried; the line names the reason and ends with an activity mark: re-arm
+     with --refused <mark> so the same unchanged PR is not merged again
+  18 --merge was sent but not confirmed: the host merge timed out, or it accepted
+     the merge and the PR did not read MERGED within the confirm reads (a merge
+     queue or an async merge). It may still land: read the PR, never merge again
   2  usage error, an unsupported URL, the PR could not be read for too long, or its checks are
      unreadable with this token and nothing shows the repository has CI (see above).
      --merge with --until-review is a usage error
@@ -1315,14 +1319,23 @@ def main(argv=None, now=time.time, sleep=time.sleep):
             return f"no CI for this head: no workflow ran in {CI_SETTLE // 60} min (path filters)"
         return False
 
-    def merge_when_ready(head, gates):
+    def merge_when_ready(head, gates, mark):
         """The exit-0 path with --merge: recheck, merge with the head guard, then confirm."""
         def refused(reason):
-            return (17, f"merge refused: {args.url} at {head}: {reason}")
+            # The mark lets a re-armed waiter (--refused) hold until the PR moves, so a
+            # standing host refusal is never merged again on the same unchanged PR.
+            return (17, f"merge refused: {args.url} at {head}: {reason}; activity {iso(mark)}")
+
+        def unconfirmed(reason):
+            return (18, f"merge unconfirmed: {args.url} at {head}: {reason}; activity {iso(mark)}")
 
         pr = host["read"]()
         if human_reviewers:
             ignore_marked_human_posts(pr, human_reviewers)
+        if pr["state"] == "MERGED":
+            return (10, f"merged: {args.url} (merged before this waiter's merge)")
+        if pr["state"] == "CLOSED":
+            return (11, f"closed without merging: {args.url}")
         if pr["state"] != "OPEN":
             return refused(f"state is {pr['state']}")
         if pr["headRefOid"] != head:
@@ -1343,20 +1356,20 @@ def main(argv=None, now=time.time, sleep=time.sleep):
         try:
             merged = host["merge"](head, args.merge_method)
         except subprocess.SubprocessError as e:
-            return refused(f"the host merge did not finish: {e}")
+            return unconfirmed(f"the host merge did not finish: {e}")
         if merged.returncode != 0:
             return refused((merged.stderr or merged.stdout or "the host refused the merge").strip())
         for attempt in range(MERGE_CONFIRM_READS):
             try:
                 pr = host["read"]()
             except (RuntimeError, subprocess.SubprocessError, ValueError, KeyError, TypeError, IndexError) as e:
-                return refused(f"the merge was accepted but the PR could not be read to confirm it: {e}")
+                return unconfirmed(f"the merge was accepted but the PR could not be read to confirm it: {e}")
             if pr["state"] == "MERGED":
                 oid = (pr.get("mergeCommit") or {}).get("oid") or "unknown"
                 return (10, f"merged: {args.url} at {head} as {oid}")
             if attempt + 1 < MERGE_CONFIRM_READS:
                 sleep(MERGE_CONFIRM_WAIT)
-        return refused("the host accepted the merge but the PR does not read MERGED")
+        return unconfirmed("the host accepted the merge but the PR does not read MERGED yet (a merge queue or an async merge may still land it)")
 
     def read_once():
         """One read: (exit code, line) to stop, or (None, waiting reason) and the activity mark."""
@@ -1453,7 +1466,7 @@ def main(argv=None, now=time.time, sleep=time.sleep):
         if ready:
             line = f"ready: {args.url} at {head}: " + "; ".join(reasons) + f"; activity {iso(mark)}"
             if args.merge:
-                return merge_when_ready(head, gates), mark
+                return merge_when_ready(head, gates, mark), mark
             return (0, line), mark
         # A run that ended unsuccessfully clears by no one's hand, as a failed check doesn't.
         if new_reviews and (runs_failed or not only_approvals(pr, state["seen"], **gates)):
