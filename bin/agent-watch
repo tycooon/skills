@@ -373,7 +373,7 @@ def validate_rereview_model(primary_runner, rereview_model):
 
 def model_for_batch(w, batch):
     rereview = w.config.get("rereview_model")
-    if rereview and batch and all(w.prs.get(k, {}).get("settled") for k, _, _, _ in batch):
+    if rereview and batch and all(SOURCE.reviewed(w.prs.get(k, {})) for k, _, _, _ in batch):
         return rereview
     return w.config["reviewer_model"]
 
@@ -1573,6 +1573,9 @@ class CommandSource:
 
     def covers(self, spec, key):
         return True
+
+    def reviewed(self, rec):
+        return bool(rec.get("settled"))
 
     def preflight(self, w, row):
         """Raise ScanError (MissingToken for a posting token) to refuse starting a run for this row."""

@@ -736,6 +736,10 @@ class PRSource:
     def covers(self, spec, key):
         return covers(spec, key)
 
+    def reviewed(self, rec):
+        settled = rec.get("settled")
+        return bool(settled) and settled.get("verdict") != "outside-filter"
+
     def preflight(self, w, row):
         variable = posting_variable(row)
         token = os.environ.get(variable)

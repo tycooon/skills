@@ -1735,6 +1735,34 @@ class Model(Base):
         self.assertEqual(self.prs()[PR1]["last_run"]["model"], "o4-mini")
         self.assertEqual(self.prs()[PR2]["last_run"]["model"], "gpt-6-astra")
 
+    def test_outside_filter_settle_does_not_use_rereview_model(self):
+        self.cli("model", self.watch, "opus", "--rereview-model", "sonnet")
+        self.activity[PR1] = act(threads=("review-bot",))
+        self.activity[PR2] = act()
+        # PR1 settled with a real verdict (`findings`); PR2 settled `outside-filter` (never reviewed).
+        self.cli("settle", self.watch, PR1, "--head", A, "--since", "2026-10-23T11:00:00Z", "--verdict", "findings")
+        self.cli("settle", self.watch, PR2, "--head", A, "--since", "2026-10-23T11:00:00Z", "--verdict", "outside-filter")
+        self.listing["acme/app"] = [
+            row(PR1, head=B, updated="2026-10-23T11:30:00Z"),
+            row(PR2, head=B, updated="2026-10-23T11:30:00Z"),
+        ]
+
+        seen = {}
+        self.cli("tick", self.watch, spawn=lambda w, url, brief, model=None: seen.setdefault(url, model))
+        self.assertEqual(seen[PR1], "sonnet")
+        self.assertEqual(seen[PR2], "opus")
+        self.assertEqual(self.prs()[PR1]["last_run"]["model"], "sonnet")
+        self.assertEqual(self.prs()[PR2]["last_run"]["model"], "opus")
+
+        # A batch mixing a real-verdict settle and an outside-filter settle uses reviewer_model.
+        w = rs.Watch(self.watch).load()
+        mixed = [(PR1, row(PR1, head=B), "new head", 1), (PR2, row(PR2, head=B), "new head", 1)]
+        self.assertEqual(rs.model_for_batch(w, mixed), "opus")
+
+        # Older state without a verdict field on `settled` still counts as reviewed.
+        w.prs[PR2]["settled"].pop("verdict")
+        self.assertEqual(rs.model_for_batch(w, mixed), "sonnet")
+
 
 class CodexRunner(Base):
     def config(self):
