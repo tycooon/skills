@@ -62,6 +62,14 @@ Exit codes:
   18 --merge was sent but not confirmed: the host merge timed out, or it accepted
      the merge and the PR did not read MERGED within the confirm reads (a merge
      queue or an async merge). It may still land: read the PR, never merge again
+  19 expected CI never started: CI_MISSING_LIMIT (30 min) passed after the waiter
+     first saw the head with no check and no workflow run, and the repository's
+     workflows either should run on it or could not be proven to skip it (never
+     merges), or under --merge CI_SETTLE passed with a path-only exemption. On
+     GitHub, appends the Actions component status when not operational; ends with
+     the activity mark. Re-arm the same waiter during an outage or once for a
+     path-only exemption (needing the owner's explicit --no-ci waiver if it exits
+     19 again); pass --no-ci on your own only after proving non-path grounds
   2  usage error, an unsupported URL, the PR could not be read for too long, or its checks are
      unreadable with this token and nothing shows the repository has CI (see above).
      --merge with --until-review, or --merge-rfc without --merge, is a usage error
@@ -81,14 +89,32 @@ GitLab has re-anchored the note to a later commit. With --merge it merges throug
 Options:
   --head SHA        the head to watch, e.g. the commit just pushed. Without it,
                     the head the first read sees.
-  --no-ci           the repository has no CI at all, so skip the checks gate.
-                    Without it, a repository with no Actions workflow and no
-                    check on its base branch's tip or its last few merged heads
-                    has none to pass from the first read; otherwise a head still without checks CI_SETTLE
-                    after the waiter first saw it counts as having none to pass
-                    when the repository has no Actions workflow, or when none of its
-                    workflows ran for the head (path filters that matched
-                    nothing, as far as the timeout can tell).
+  --no-ci           the repository has no CI at all (or this head has been verified
+                    by hand on non-path grounds, or explicitly waived by the owner
+                    for a path-only head), so waive missing CI from the first read
+                    (under --merge, --no-ci waives missing CI only: if a run or
+                    check exists for the head and is pending or failed, it still
+                    holds or refuses). Without it, a repository with no Actions workflow
+                    (absent or empty .github/workflows/ at head, base, and default
+                    branch) and no check on its base branch's tip or its last few
+                    merged heads has none to pass from the first read; otherwise a
+                    head still without checks CI_SETTLE after the waiter first saw
+                    it counts as having none to pass only on GitHub when no
+                    workflow ran for the head and every active workflow's triggers
+                    are proven to skip it (organisation or ruleset required
+                    workflows live outside the repository and are not covered by
+                    this proof; pull_request_target runs attach to the
+                    default-branch SHA rather than head_sha, so a repo whose only
+                    matching workflow uses pull_request_target exits 19 and needs
+                    --no-ci once verified; under --merge, an exemption that rests
+                    only on a path mismatch never merges by itself and exits 19
+                    once CI_SETTLE passes — a path comparison alone never lifts
+                    the gate: re-arm the same waiter once and ask the owner for an
+                    explicit --no-ci waiver if it exits 19 again, while
+                    branch/event exclusions still merge and plain waits still exit
+                    0 naming path-only). Otherwise (including external CI with no
+                    workflows, or GitLab) it waits up to CI_MISSING_LIMIT and
+                    exits 19.
   --reviewer LOGIN  the AI reviewer's account; its reviews count even
                     without an identity line. Repeatable. Given, only listed
                     accounts' verdicts without a role-qualified identity count.
@@ -155,6 +181,8 @@ import re
 import subprocess
 import sys
 import time
+import urllib.parse
+import urllib.request
 from datetime import datetime, timezone
 
 # A reviewer or CI run usually lands within minutes; one GraphQL read per wait
@@ -169,10 +197,16 @@ QUIET_LIMIT = 4 * 3600
 RETRY_WAIT = 180
 # A pushed head can take a moment to show up on the PR.
 HEAD_SETTLE = 600
-# Actions creates a push's workflow runs within seconds. A head with no run this
-# long after the waiter first saw it triggered none: its paths matched no
-# workflow's filters, and no check will ever report on it.
+# Wait this long after first seeing a head with no checks before checking
+# whether any workflow's triggers match it (or, without workflows, whether
+# external CI will report). The timeout alone never proves no workflow will run.
 CI_SETTLE = 600
+# Exit 19 when a head still has no check and no workflow run this long after
+# first seeing it, and the workflows could not be proven to skip it.
+CI_MISSING_LIMIT = 1800
+# Retry transient API errors while reading workflows at most this often.
+TRIGGER_RETRY = 300
+GITHUB_STATUS_URL = "https://www.githubstatus.com/api/v2/components.json"
 # Runs for a head start within seconds of each other; this only covers a run
 # Actions creates late.
 RUN_SETTLE = 120
@@ -196,12 +230,17 @@ GL_MERGE_FLAGS = {"squash": "--squash", "merge": None, "rebase": "--rebase"}
 QUERY_TEMPLATE = """
 query($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) {
+    defaultBranchRef { name target { oid } }
     pullRequest(number: $number) {
       state
       title
       author { login }
       headRefOid
+      headRefName
       baseRefName
+      baseRefOid
+      isCrossRepository
+      changedFiles
       updatedAt
       mergeable
       mergeStateStatus
@@ -235,6 +274,7 @@ query($owner: String!, $name: String!, $number: Int!) {
         nodes { author { login } body createdAt }
       }
       commits(last: 1) {
+        totalCount
         nodes {
           commit {
             oid
@@ -348,9 +388,14 @@ def graphql(query, **variables):
 
 
 def read_pr(owner, name, number):
-    pr = graphql(QUERY_NO_CHECKS if checks_unreadable else QUERY, owner=owner, name=name, number=number)["repository"]["pullRequest"]
+    repo = graphql(QUERY_NO_CHECKS if checks_unreadable else QUERY, owner=owner, name=name, number=number)["repository"]
+    pr = repo["pullRequest"]
     if pr is None:
         raise RuntimeError("no such pull request")
+    default_ref = repo.get("defaultBranchRef") or {}
+    if default_ref.get("name"):
+        pr["defaultBranchName"] = default_ref["name"]
+        pr["defaultBranchOid"] = (default_ref.get("target") or {}).get("oid")
     if checks_unreadable:
         for node in pr["commits"]["nodes"]:
             node["commit"]["statusCheckRollup"] = actions_rollup(owner, name, node["commit"]["oid"])
@@ -572,6 +617,793 @@ def actions_rollup(owner, name, sha):
     statuses = [{"__typename": "StatusContext", "context": context, "state": state.upper(), "createdAt": created}
                 for context, state, created in commit_statuses(owner, name, sha)]
     return {"contexts": {"nodes": checks + statuses}} if checks or statuses else None
+
+
+# --- GitHub Actions workflow trigger proof (stdlib-only) ---------------------------
+
+RELEVANT_TRIGGERS = {
+    "push": frozenset({"branches", "branches-ignore", "tags", "tags-ignore", "paths", "paths-ignore"}),
+    "pull_request": frozenset({"branches", "branches-ignore", "paths", "paths-ignore", "types"}),
+    "pull_request_target": frozenset({"branches", "branches-ignore", "paths", "paths-ignore", "types"}),
+}
+# Events documented by GitHub Actions that never fire from pushing a PR head commit.
+# Any event outside RELEVANT_TRIGGERS | NON_PR_HEAD_EVENTS (including miscased names) is unknown.
+NON_PR_HEAD_EVENTS = frozenset({
+    "branch_protection_rule", "check_run", "check_suite", "delete", "deployment",
+    "deployment_status", "discussion", "discussion_comment", "fork", "gollum",
+    "issue_comment", "issues", "label", "merge_group", "milestone", "page_build",
+    "project", "project_card", "project_column", "public", "pull_request_review",
+    "pull_request_review_comment", "registry_package", "release", "repository_dispatch",
+    "schedule", "status", "watch", "workflow_call", "workflow_dispatch", "workflow_run",
+})
+KNOWN_EVENTS = frozenset(RELEVANT_TRIGGERS) | NON_PR_HEAD_EVENTS
+PR_ALWAYS_TRIGGER_TYPES = frozenset({"opened", "synchronize"})
+# GitHub's documented diff limits for path-filter evaluation, and Contents API directory cap.
+GH_MAX_FILTER_FILES = 3000
+GH_MAX_FILTER_COMMITS = 1000
+GH_MAX_CONTENTS_ENTRIES = 1000
+
+
+class WorkflowParseError(Exception):
+    """Workflow YAML uses syntax the strict on: reader does not support."""
+
+
+class PatternError(Exception):
+    """Filter pattern uses a construct the matcher does not implement."""
+
+
+def _strip_yaml_comment(text):
+    in_single = in_double = False
+    i = 0
+    while i < len(text):
+        ch = text[i]
+        if in_single:
+            if ch == "'":
+                if i + 1 < len(text) and text[i + 1] == "'":
+                    i += 2
+                    continue
+                in_single = False
+        elif in_double:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+        else:
+            if ch == "'":
+                in_single = True
+            elif ch == '"':
+                in_double = True
+            elif ch == "#" and (i == 0 or text[i - 1] in " \t"):
+                return text[:i].rstrip()
+        i += 1
+    return text.rstrip()
+
+
+def _parse_quoted(text, start=0):
+    quote = text[start]
+    out = []
+    i = start + 1
+    if quote == "'":
+        while i < len(text):
+            ch = text[i]
+            if ch == "'":
+                if i + 1 < len(text) and text[i + 1] == "'":
+                    out.append("'")
+                    i += 2
+                    continue
+                return "".join(out), i + 1
+            out.append(ch)
+            i += 1
+        raise WorkflowParseError("unterminated single-quoted string")
+    escapes = {"\\": "\\", '"': '"', "/": "/", "n": "\n", "r": "\r", "t": "\t", "b": "\b", "f": "\f"}
+    while i < len(text):
+        ch = text[i]
+        if ch == "\\":
+            if i + 1 >= len(text):
+                raise WorkflowParseError("unterminated escape in double-quoted string")
+            nxt = text[i + 1]
+            if nxt in escapes:
+                out.append(escapes[nxt])
+                i += 2
+            elif nxt == "u" and i + 6 <= len(text):
+                hex_part = text[i + 2 : i + 6]
+                if not re.fullmatch(r"[0-9a-fA-F]{4}", hex_part):
+                    raise WorkflowParseError("invalid unicode escape")
+                out.append(chr(int(hex_part, 16)))
+                i += 6
+            else:
+                raise WorkflowParseError(f"unsupported escape \\{nxt}")
+            continue
+        if ch == '"':
+            return "".join(out), i + 1
+        out.append(ch)
+        i += 1
+    raise WorkflowParseError("unterminated double-quoted string")
+
+
+def _parse_scalar(text):
+    s = text.strip()
+    if not s:
+        raise WorkflowParseError("empty scalar")
+    if s[0] in ("'", '"'):
+        val, end = _parse_quoted(s, 0)
+        if s[end:].strip():
+            raise WorkflowParseError(f"unexpected trailing content after quoted scalar: {s[end:].strip()}")
+        return val
+    if s[0] in "&*!|>{}[]%@`?,":
+        raise WorkflowParseError(f"unsupported YAML syntax: {s}")
+    if s == ":" or s.startswith((": ", ":\t")) or ": " in s or ":\t" in s or s.endswith(":"):
+        raise WorkflowParseError(f"unexpected mapping syntax in scalar: {s}")
+    if s == "<<":
+        raise WorkflowParseError("YAML merge key is not supported")
+    return s
+
+
+def _parse_flow_list(text):
+    s = text.strip()
+    if not (s.startswith("[") and s.endswith("]")):
+        raise WorkflowParseError("unterminated flow list")
+    inner = s[1:-1].strip()
+    if not inner:
+        return []
+    items = []
+    i = 0
+    while i < len(inner):
+        while i < len(inner) and inner[i] in " \t":
+            i += 1
+        if i >= len(inner):
+            break
+        if inner[i] == ",":
+            raise WorkflowParseError("empty item in flow list")
+        if inner[i] in ("'", '"'):
+            val, end = _parse_quoted(inner, i)
+            items.append(val)
+            i = end
+            while i < len(inner) and inner[i] in " \t":
+                i += 1
+            if i < len(inner):
+                if inner[i] != ",":
+                    raise WorkflowParseError("expected ',' in flow list")
+                i += 1
+        else:
+            start = i
+            while i < len(inner) and inner[i] != ",":
+                if inner[i] in "[]{}'\"":
+                    raise WorkflowParseError(f"unsupported token {inner[i]!r} in flow list")
+                i += 1
+            items.append(_parse_scalar(inner[start:i]))
+            if i < len(inner) and inner[i] == ",":
+                i += 1
+    return items
+
+
+def _split_mapping_line(text):
+    s = text.strip()
+    if not s:
+        raise WorkflowParseError("empty mapping line")
+    if s[0] in ("'", '"'):
+        key, end = _parse_quoted(s, 0)
+        rest = s[end:].lstrip(" ")
+        if not rest.startswith(":") or (len(rest) > 1 and rest[1] not in " \t"):
+            raise WorkflowParseError(f"expected ':' after key {key!r}")
+        return key, rest[1:].strip()
+    for i, ch in enumerate(s):
+        if ch == ":" and (i + 1 == len(s) or s[i + 1] in " \t"):
+            key = _parse_scalar(s[:i])
+            return key, s[i + 1 :].strip()
+    raise WorkflowParseError(f"expected key: value, got {s!r}")
+
+
+def _is_seq_item(text):
+    return text == "-" or (len(text) >= 2 and text[0] == "-" and text[1] in " \t")
+
+
+def _consume_flow_list(initial, entries, start_idx, min_indent):
+    """Join a flow list starting on `initial` across any indented continuation lines."""
+    buf = initial
+    idx = start_idx
+    while not buf.endswith("]"):
+        if idx >= len(entries) or entries[idx][0] < min_indent:
+            raise WorkflowParseError("unterminated flow list")
+        buf = buf + " " + entries[idx][1]
+        idx += 1
+    return _parse_flow_list(buf), idx
+
+
+def _parse_trigger_body(event, rest, child_entries):
+    allowed = RELEVANT_TRIGGERS[event]
+    if rest:
+        if rest in ("null", "~", "{}") and not child_entries:
+            return {}
+        raise WorkflowParseError(f"unsupported inline value for {event}: {rest}")
+    if not child_entries:
+        return {}
+    cfg = {}
+    key_indent = child_entries[0][0]
+    j = 0
+    while j < len(child_entries):
+        indent, text = child_entries[j]
+        if indent != key_indent:
+            raise WorkflowParseError(f"odd indentation in {event}")
+        key, kval = _split_mapping_line(text)
+        if key not in allowed:
+            raise WorkflowParseError(f"unknown key {key!r} in {event}")
+        if key in cfg:
+            raise WorkflowParseError(f"duplicate key {key!r} in {event}")
+        j += 1
+        if kval:
+            if kval in ("null", "~", "{}"):
+                raise WorkflowParseError(f"null or empty {event}.{key}")
+            if kval.startswith("["):
+                items, j = _consume_flow_list(kval, child_entries, j, key_indent)
+                if not items or any(not item for item in items):
+                    raise WorkflowParseError(f"empty {event}.{key}")
+                cfg[key] = items
+            elif key == "types":
+                val = _parse_scalar(kval)
+                if not val:
+                    raise WorkflowParseError(f"empty {event}.types")
+                cfg[key] = [val]
+            else:
+                raise WorkflowParseError(f"expected list for {event}.{key}")
+        else:
+            if j >= len(child_entries):
+                raise WorkflowParseError(f"empty {event}.{key}")
+            item_indent = child_entries[j][0]
+            if item_indent < key_indent or not _is_seq_item(child_entries[j][1]):
+                raise WorkflowParseError(f"expected list items for {event}.{key}")
+            items = []
+            while j < len(child_entries):
+                c_indent, c_text = child_entries[j]
+                if c_indent == item_indent and _is_seq_item(c_text):
+                    item_val = c_text[1:].strip()
+                    if not item_val or item_val in ("null", "~"):
+                        raise WorkflowParseError(f"empty list item in {event}.{key}")
+                    parsed = _parse_scalar(item_val)
+                    if not parsed:
+                        raise WorkflowParseError(f"empty list item in {event}.{key}")
+                    items.append(parsed)
+                    j += 1
+                elif c_indent > item_indent or (c_indent > key_indent and not _is_seq_item(c_text)):
+                    raise WorkflowParseError(f"odd indentation in {event}.{key}")
+                else:
+                    break
+            cfg[key] = items
+    for a, b in (("paths", "paths-ignore"), ("branches", "branches-ignore"), ("tags", "tags-ignore")):
+        if a in cfg and b in cfg:
+            raise WorkflowParseError(f"cannot combine {a} and {b} in {event}")
+    return cfg
+
+
+def parse_workflow_on(content):
+    """Strictly parse the top-level `on:` block of a GitHub Actions workflow.
+
+    Returns {event_name: {filter_key: [values]}}. Raises WorkflowParseError on
+    any syntax it does not fully understand rather than guessing.
+    """
+    text = content.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
+    lines = text.split("\n")
+    seen_doc_start = seen_content = False
+    on_header = None
+    on_body = None
+    collecting = False
+    for raw in lines:
+        leading = raw[: len(raw) - len(raw.lstrip(" \t"))]
+        if "\t" in leading:
+            raise WorkflowParseError("tab indentation is not supported")
+        indent = len(leading)
+        stripped = _strip_yaml_comment(raw[indent:])
+        if indent == 0 and re.fullmatch(r"---(?:\s.*)?", raw):
+            if seen_content or seen_doc_start:
+                raise WorkflowParseError("multi-document YAML is not supported")
+            seen_doc_start = True
+            collecting = False
+            continue
+        if indent == 0 and re.fullmatch(r"\.\.\.(?:\s.*)?", raw):
+            raise WorkflowParseError("multi-document YAML is not supported")
+        if not stripped:
+            continue
+        seen_content = True
+        if indent == 0:
+            collecting = False
+            if re.match(r"""^(?:on|"on"|'on')[ \t]*:(?:[ \t]|$)""", stripped):
+                if on_header is not None:
+                    raise WorkflowParseError("duplicate on: key")
+                _, rest = _split_mapping_line(stripped)
+                on_header = rest
+                on_body = []
+                collecting = True
+        elif collecting:
+            on_body.append((indent, stripped))
+    if on_header is None:
+        raise WorkflowParseError("missing on: block")
+    if "${{" in on_header or any("${{" in line for _, line in on_body):
+        raise WorkflowParseError("expressions in on: are not supported")
+    def _check_event(ev):
+        if ev not in KNOWN_EVENTS:
+            raise WorkflowParseError(f"unknown trigger event {ev!r}")
+        return ev
+
+    if on_header:
+        if on_header.startswith("["):
+            events, end = _consume_flow_list(on_header, on_body, 0, 1)
+            if end != len(on_body):
+                raise WorkflowParseError("unexpected lines after on: flow list")
+            if not events:
+                raise WorkflowParseError("empty on: block")
+            return {_check_event(ev): {} for ev in events}
+        if on_body:
+            raise WorkflowParseError("unexpected indented lines after inline on:")
+        return {_check_event(_parse_scalar(on_header)): {}}
+    if not on_body:
+        raise WorkflowParseError("empty on: block")
+    base_indent = on_body[0][0]
+    if _is_seq_item(on_body[0][1]):
+        events = {}
+        for indent, item in on_body:
+            if indent != base_indent or not _is_seq_item(item):
+                raise WorkflowParseError("odd indentation in on: list")
+            ev = _check_event(_parse_scalar(item[1:].strip()))
+            events[ev] = {}
+        return events
+    triggers = {}
+    idx = 0
+    while idx < len(on_body):
+        indent, line = on_body[idx]
+        if indent != base_indent:
+            raise WorkflowParseError("odd indentation in on: mapping")
+        event, rest = _split_mapping_line(line)
+        _check_event(event)
+        if event in triggers:
+            raise WorkflowParseError(f"duplicate trigger {event!r}")
+        idx += 1
+        children = []
+        while idx < len(on_body) and on_body[idx][0] > base_indent:
+            children.append(on_body[idx])
+            idx += 1
+        if event in RELEVANT_TRIGGERS:
+            triggers[event] = _parse_trigger_body(event, rest, children)
+        else:
+            triggers[event] = {}
+    return triggers
+
+
+def _compile_char_class(spec):
+    if not spec or spec[0] in ("^", "!") or "[: " in spec or "[:" in spec or "\\" in spec or "[" in spec:
+        raise PatternError(f"unsupported character class [{spec}]")
+    i = 0
+    while i < len(spec):
+        c = spec[i]
+        if not c.isascii() or not c.isalnum():
+            raise PatternError(f"unsupported character in class [{spec}]")
+        if i + 2 < len(spec) and spec[i + 1] == "-":
+            hi = spec[i + 2]
+            if not (
+                ("a" <= c <= hi <= "z")
+                or ("A" <= c <= hi <= "Z")
+                or ("0" <= c <= hi <= "9")
+            ):
+                raise PatternError(f"unsupported range in class [{spec}]")
+            i += 3
+        else:
+            i += 1
+    return f"[{spec}]"
+
+
+def compile_filter_pattern(pattern):
+    """Compile a GitHub Actions filter pattern to a regex. Raises PatternError on unsupported constructs."""
+    atoms = []  # (regex_piece, quantifiable)
+    i = 0
+    n = len(pattern)
+    while i < n:
+        ch = pattern[i]
+        if ch == "\\":
+            if i + 1 >= n:
+                raise PatternError("trailing backslash in pattern")
+            atoms.append((re.escape(pattern[i + 1]), True))
+            i += 2
+        elif ch == "*":
+            if i + 1 < n and pattern[i + 1] == "*":
+                if i + 2 < n and pattern[i + 2] == "*":
+                    raise PatternError("unsupported '***' in pattern")
+                if i + 2 < n and pattern[i + 2] == "/":
+                    if atoms and atoms[-1] == ("/", True):
+                        atoms[-1] = ("(?:/|/.+/)", False)
+                    elif not atoms:
+                        atoms.append(("(?:.*/)?", False))
+                    else:
+                        atoms.append((".*", False))
+                        atoms.append(("/", True))
+                    i += 3
+                else:
+                    atoms.append((".*", False))
+                    i += 2
+            else:
+                atoms.append(("[^/]*", False))
+                i += 1
+        elif ch in ("?", "+"):
+            if not atoms or not atoms[-1][1]:
+                raise PatternError(f"quantifier {ch!r} without preceding character")
+            prev, _ = atoms[-1]
+            atoms[-1] = (prev + ch, False)
+            i += 1
+        elif ch == "[":
+            end = pattern.find("]", i + 1)
+            if end == -1:
+                raise PatternError("unclosed '[' in pattern")
+            atoms.append((_compile_char_class(pattern[i + 1 : end]), True))
+            i = end + 1
+        elif ch in ("]", "{", "}"):
+            raise PatternError(f"unsupported character {ch!r} in pattern")
+        else:
+            atoms.append((re.escape(ch), True))
+            i += 1
+    return re.compile(r"\A" + "".join(piece for piece, _ in atoms) + r"\Z", re.DOTALL)
+
+
+def match_filter_pattern(pattern, value):
+    return compile_filter_pattern(pattern).match(value) is not None
+
+
+def admits_value(patterns, value, *, ignore=False):
+    if not patterns:
+        raise PatternError("empty filter list")
+    if ignore and any(p.startswith("!") for p in patterns):
+        raise PatternError("negation '!' is not supported in -ignore filters")
+    if not ignore and all(p.startswith("!") for p in patterns):
+        raise PatternError("negated-only filter list")
+    state = False
+    for raw in patterns:
+        neg = raw.startswith("!")
+        pat = raw[1:] if neg else raw
+        if match_filter_pattern(pat, value):
+            state = not neg
+    return (not state) if ignore else state
+
+
+def _admits_branch(cfg, branch):
+    if "branches" in cfg:
+        return admits_value(cfg["branches"], branch, ignore=False)
+    if "branches-ignore" in cfg:
+        return admits_value(cfg["branches-ignore"], branch, ignore=True)
+    return True
+
+
+def _admits_paths(cfg, changed_files):
+    if "paths" in cfg:
+        return any(admits_value(cfg["paths"], f, ignore=False) for f in changed_files)
+    if "paths-ignore" in cfg:
+        return any(admits_value(cfg["paths-ignore"], f, ignore=True) for f in changed_files)
+    return True
+
+
+def workflow_would_trigger(triggers, *, base_branch, head_branch, is_fork, changed_files,
+                           too_many_files=False, too_many_commits=False, events=None):
+    """Evaluate parsed `on:` triggers for a PR head.
+
+    Returns "trigger", "skip", "skip-path" (skipped only via a path mismatch),
+    or ("unknown", reason).
+    """
+    allowed_events = set(events) if events is not None else set(RELEVANT_TRIGGERS)
+    unknown_reason = None
+    path_excluded = False
+    try:
+        for ev in ("pull_request", "pull_request_target"):
+            if ev not in allowed_events or ev not in triggers:
+                continue
+            cfg = triggers[ev]
+            ev_types = set(cfg["types"]) if "types" in cfg else None
+            if not _admits_branch(cfg, base_branch):
+                continue
+            if "paths" in cfg or "paths-ignore" in cfg:
+                if too_many_files:
+                    unknown_reason = unknown_reason or f"PR changes more than {GH_MAX_FILTER_FILES} files"
+                    continue
+                if too_many_commits:
+                    unknown_reason = unknown_reason or f"PR has more than {GH_MAX_FILTER_COMMITS} commits"
+                    continue
+                if not changed_files:
+                    unknown_reason = unknown_reason or "PR has no changed files to check against path filters"
+                    continue
+                if not _admits_paths(cfg, changed_files):
+                    path_excluded = True
+                    continue
+            if ev_types is None or (ev_types & PR_ALWAYS_TRIGGER_TYPES):
+                return "trigger"
+            unknown_reason = unknown_reason or f"{ev} activity types ({', '.join(cfg['types'])}) cannot be ruled out"
+        if "push" in allowed_events and "push" in triggers and not is_fork:
+            cfg = triggers["push"]
+            tags_only = ("tags" in cfg or "tags-ignore" in cfg) and "branches" not in cfg and "branches-ignore" not in cfg
+            if not tags_only:
+                if "branches" in cfg or "branches-ignore" in cfg:
+                    if not head_branch:
+                        unknown_reason = unknown_reason or "PR head branch name unavailable"
+                    elif _admits_branch(cfg, head_branch):
+                        if "paths" in cfg or "paths-ignore" in cfg:
+                            # A push's diff is before..after, not the PR's net diff, so any
+                            # push trigger with path filters on an admitted branch is unknown.
+                            unknown_reason = unknown_reason or "push trigger has path filters"
+                        else:
+                            return "trigger"
+                else:
+                    if "paths" in cfg or "paths-ignore" in cfg:
+                        unknown_reason = unknown_reason or "push trigger has path filters"
+                    else:
+                        return "trigger"
+    except PatternError as e:
+        return ("unknown", str(e))
+    if unknown_reason:
+        return ("unknown", unknown_reason)
+    return "skip-path" if path_excluded else "skip"
+
+
+def gh_pr_changed_files(owner, name, number):
+    """(files, too_many) for a PR's whole diff, including previous_filename on renames."""
+    files = []
+    count = 0
+    max_pages = GH_MAX_FILTER_FILES // 100 + 1
+    for page in range(1, max_pages + 1):
+        r = gh(["api", f"repos/{owner}/{name}/pulls/{number}/files?per_page=100&page={page}"])
+        if r.returncode != 0:
+            raise RuntimeError(r.stderr.strip() or "gh api pulls/files failed")
+        rows = json.loads(r.stdout)
+        if not isinstance(rows, list):
+            raise RuntimeError("unexpected pulls/files response")
+        count += len(rows)
+        if count > GH_MAX_FILTER_FILES:
+            return files, True
+        for row in rows:
+            if row.get("filename"):
+                files.append(row["filename"])
+            if row.get("previous_filename"):
+                files.append(row["previous_filename"])
+        if len(rows) < 100:
+            break
+    return files, False
+
+
+def gh_workflow_states(owner, name):
+    """Best-effort {path: state} from actions/workflows; empty dict on failure or non-JSON."""
+    try:
+        r = gh(["api", f"repos/{owner}/{name}/actions/workflows?per_page=100"])
+        if r.returncode != 0 or not r.stdout.lstrip().startswith("{"):
+            return {}
+        data = json.loads(r.stdout)
+        return {wf["path"]: wf.get("state") for wf in (data.get("workflows") or []) if wf.get("path")}
+    except (RuntimeError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+        return {}
+
+
+def _is_not_found(r):
+    text = f"{r.stderr}\n{r.stdout}"
+    return "404" in text or "Not Found" in text
+
+
+def _gh_list_workflows(owner, name, ref):
+    """Map {filename: entry} of .yml/.yaml files under .github/workflows at ref, or {} if absent (404).
+    Raises WorkflowParseError on symlinks/unsupported entries and RuntimeError on other API failures."""
+    qref = urllib.parse.quote(ref, safe="")
+    r = gh(["api", f"repos/{owner}/{name}/contents/.github/workflows?ref={qref}"])
+    if r.returncode != 0:
+        if _is_not_found(r):
+            return {}
+        raise RuntimeError(r.stderr.strip() or "gh api failed")
+    entries = json.loads(r.stdout)
+    if not isinstance(entries, list):
+        raise RuntimeError("unexpected response listing .github/workflows")
+    if len(entries) >= GH_MAX_CONTENTS_ENTRIES:
+        raise WorkflowParseError(f".github/workflows/ listing reached GitHub's {GH_MAX_CONTENTS_ENTRIES}-entry cap")
+    out = {}
+    for e in entries:
+        if not isinstance(e, dict):
+            continue
+        etype = e.get("type")
+        if etype not in ("file", "dir"):
+            raise WorkflowParseError(f"unsupported {etype} entry in .github/workflows/: {e.get('name')}")
+        fname = e.get("name") or ""
+        if etype == "file" and fname.lower().endswith((".yml", ".yaml")):
+            out[fname] = e
+    return out
+
+
+def _gh_read_workflow(owner, name, path, ref):
+    qpath = urllib.parse.quote(path, safe="/")
+    qref = urllib.parse.quote(ref, safe="")
+    r = gh(["api", "-H", "Accept: application/vnd.github.raw", f"repos/{owner}/{name}/contents/{qpath}?ref={qref}"])
+    if r.returncode != 0:
+        raise RuntimeError(r.stderr.strip() or "gh api failed")
+    return r.stdout
+
+
+def gh_has_workflow_files(owner, name, number, pr, head):
+    """Check whether .github/workflows/ has any workflow file at head, base, or default branch.
+
+    Returns (has_files, reason, retryable) where has_files is True, False (proven
+    empty/absent on all checked refs), or None (could not prove)."""
+    is_fork = bool(pr.get("isCrossRepository"))
+    base_branch = pr["baseRefName"]
+    base_ref = pr.get("baseRefOid") or base_branch
+    default_branch = pr.get("defaultBranchName")
+    default_ref = pr.get("defaultBranchOid") or default_branch
+    try:
+        base_entries = _gh_list_workflows(owner, name, base_ref)
+        if base_entries:
+            return (True, None, False)
+        if default_branch and default_branch != base_branch:
+            if _gh_list_workflows(owner, name, default_ref):
+                return (True, None, False)
+        if is_fork:
+            if isinstance(pr.get("changedFiles"), int) and pr["changedFiles"] > GH_MAX_FILTER_FILES:
+                return (None, "fork PR may add .github/workflows/", False)
+            changed_files, too_many = gh_pr_changed_files(owner, name, number)
+            if too_many or any(f.startswith(".github/workflows/") for f in changed_files):
+                return (None, "fork PR may add .github/workflows/", False)
+            return (False, None, False)
+        head_entries = _gh_list_workflows(owner, name, head)
+        return (bool(head_entries), None, False)
+    except WorkflowParseError as e:
+        return (None, str(e), False)
+    except (RuntimeError, subprocess.SubprocessError, ValueError, KeyError, TypeError) as e:
+        return (None, f"could not list .github/workflows: {e}", True)
+
+
+def gh_workflow_triggers(owner, name, number, pr, head):
+    """Prove whether any active Actions workflow would trigger for this PR head.
+
+    Returns (verdict, detail, retryable):
+      - ("none-trigger", workflow_count_read, False)
+      - ("none-trigger-path", workflow_count_read, False)  # rested on at least one path mismatch
+      - ("some-trigger", [workflow_names], False)
+      - ("unknown", reason, retryable)
+    """
+    is_fork = bool(pr.get("isCrossRepository"))
+    base_branch = pr["baseRefName"]
+    base_ref = pr.get("baseRefOid") or base_branch
+    default_branch = pr.get("defaultBranchName")
+    if default_branch:
+        default_ref = pr.get("defaultBranchOid") or default_branch
+        same_default = (default_branch == base_branch and default_ref == base_ref)
+    else:
+        default_branch = base_branch
+        default_ref = base_ref
+        same_default = True
+    head_branch = pr.get("headRefName")
+    commit_count = (pr.get("commits") or {}).get("totalCount")
+    too_many_commits = isinstance(commit_count, int) and commit_count > GH_MAX_FILTER_COMMITS
+    if isinstance(pr.get("changedFiles"), int) and pr["changedFiles"] > GH_MAX_FILTER_FILES:
+        changed_files, too_many = [], True
+    else:
+        try:
+            changed_files, too_many = gh_pr_changed_files(owner, name, number)
+        except (RuntimeError, subprocess.SubprocessError, ValueError, KeyError, TypeError) as e:
+            return ("unknown", f"could not read PR files: {e}", True)
+    if is_fork and (too_many or any(f.startswith(".github/workflows/") for f in changed_files)):
+        return ("unknown", "fork PR modifies .github/workflows/", False)
+    try:
+        base_entries = _gh_list_workflows(owner, name, base_ref)
+        head_entries = base_entries if is_fork else _gh_list_workflows(owner, name, head)
+        default_entries = base_entries if same_default else _gh_list_workflows(owner, name, default_ref)
+    except WorkflowParseError as e:
+        return ("unknown", str(e), False)
+    except (RuntimeError, subprocess.SubprocessError, ValueError, KeyError, TypeError) as e:
+        return ("unknown", f"could not list .github/workflows: {e}", True)
+    states = gh_workflow_states(owner, name)
+
+    def _active(entries):
+        return {k: v for k, v in entries.items() if states.get(v.get("path"), "active") == "active"}
+
+    base_entries = _active(base_entries)
+    head_entries = base_entries if is_fork else _active(head_entries)
+    default_entries = base_entries if same_default else _active(default_entries)
+    all_names = sorted(set(head_entries) | set(base_entries))
+    total_workflows = len(set(all_names) | set(default_entries))
+    blob_cache = {}
+
+    def _read_entry(entry, ref):
+        sha = entry.get("sha")
+        if sha and sha in blob_cache:
+            return blob_cache[sha]
+        raw = _gh_read_workflow(owner, name, entry["path"], ref)
+        if sha:
+            blob_cache[sha] = raw
+        return raw
+
+    def _eval_raw(raw, events):
+        try:
+            triggers = parse_workflow_on(raw)
+        except WorkflowParseError as e:
+            return ("unknown", str(e))
+        return workflow_would_trigger(
+            triggers, base_branch=base_branch, head_branch=head_branch,
+            is_fork=is_fork, changed_files=changed_files,
+            too_many_files=too_many, too_many_commits=too_many_commits,
+            events=events,
+        )
+
+    triggering, unknowns = [], []
+    seen_triggering = set()
+    used_path_skip = False
+    # pull_request and push come from the PR's head/base revisions; pull_request_target
+    # is evaluated exclusively from the default branch below.
+    for wf_name in all_names:
+        he = head_entries.get(wf_name)
+        be = base_entries.get(wf_name)
+        try:
+            if is_fork:
+                raw = _read_entry(be, base_ref)
+                res = _eval_raw(raw, ("pull_request", "push"))
+                if res == "trigger":
+                    triggering.append(wf_name)
+                    seen_triggering.add(wf_name)
+                elif res == "skip-path":
+                    used_path_skip = True
+                elif isinstance(res, tuple):
+                    unknowns.append((wf_name, res[1]))
+            elif he and be:
+                raw_head = _read_entry(he, head)
+                raw_base = _read_entry(be, base_ref)
+                if raw_head == raw_base:
+                    res = _eval_raw(raw_head, ("pull_request", "push"))
+                    if res == "trigger":
+                        triggering.append(wf_name)
+                        seen_triggering.add(wf_name)
+                    elif res == "skip-path":
+                        used_path_skip = True
+                    elif isinstance(res, tuple):
+                        unknowns.append((wf_name, res[1]))
+                else:
+                    # A clean merge can combine edits from both sides (e.g. a branch filter on base
+                    # and a path filter on head) into a triggering workflow even if each side skips.
+                    unknowns.append((wf_name, "differs between head and base"))
+            else:
+                side, entry, side_ref = ("head", he, head) if he else ("base", be, base_ref)
+                raw = _read_entry(entry, side_ref)
+                res = _eval_raw(raw, ("pull_request", "push"))
+                if res == "skip-path":
+                    used_path_skip = True
+                elif res != "skip":
+                    unknowns.append((wf_name, f"only on {side} and may trigger"))
+        except (RuntimeError, subprocess.SubprocessError) as e:
+            return ("unknown", f"could not read {wf_name}: {e}", True)
+    # GitHub runs pull_request_target exclusively from the repository's default branch.
+    for wf_name, de in sorted(default_entries.items()):
+        try:
+            raw_default = _read_entry(de, default_ref)
+            res = _eval_raw(raw_default, ("pull_request_target",))
+            if res == "trigger":
+                if wf_name not in seen_triggering:
+                    triggering.append(f"{wf_name} (pull_request_target: runs attach to the default-branch SHA, not head_sha)")
+                    seen_triggering.add(wf_name)
+            elif res == "skip-path":
+                used_path_skip = True
+            elif isinstance(res, tuple):
+                reason = res[1] if same_default else f"on default branch {default_branch}: {res[1]}"
+                unknowns.append((wf_name, reason))
+        except (RuntimeError, subprocess.SubprocessError) as e:
+            return ("unknown", f"could not read {wf_name} on {default_branch}: {e}", True)
+    if triggering:
+        return ("some-trigger", triggering, False)
+    if unknowns:
+        wf_name, reason = unknowns[0]
+        return ("unknown", f"{wf_name}: {reason}", False)
+    return ("none-trigger-path" if used_path_skip else "none-trigger", total_workflows, False)
+
+
+def github_actions_status():
+    """GitHub Actions component status hint when not operational, else None. Never raises."""
+    try:
+        with urllib.request.urlopen(GITHUB_STATUS_URL, timeout=5) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        for comp in data.get("components") or []:
+            if (comp.get("name") or "").lower() == "actions":
+                status = comp.get("status")
+                if status and status != "operational":
+                    return f"GitHub Actions status: {status}"
+                return None
+    except Exception:
+        pass
+    return None
 
 
 # --- GitLab: each read is mapped onto the GitHub PR shape the gates read -----------
@@ -825,6 +1657,11 @@ def gl_workflow_runs(host, project, iid, sha):
     return on_sha + len(of_mr)
 
 
+def gl_workflow_triggers():
+    """GitLab has no host-side signal proving rules:/changes: skipped a pipeline."""
+    return ("unknown", "GitLab CI rules are not evaluated", False)
+
+
 def forge(url, human_reviewers=()):
     """The host calls the waiter makes, bound to one PR or MR, or None for an unsupported URL.
     The GitHub ones look the module's functions up at call time, so tests can replace them."""
@@ -837,8 +1674,11 @@ def forge(url, human_reviewers=()):
             "merged_branch_tip": lambda branch: merged_branch_tip(owner, name, branch),
             "changed_hunks": lambda old, new: changed_hunks(owner, name, old, new),
             "workflow_count": lambda: workflow_count(owner, name),
+            "has_workflow_files": lambda pr, sha: gh_has_workflow_files(owner, name, number, pr, sha),
             "recent_checks": lambda base: recent_checks(owner, name, base),
             "workflow_runs": lambda sha: workflow_runs(owner, name, sha),
+            "workflow_triggers": lambda pr, sha: gh_workflow_triggers(owner, name, number, pr, sha),
+            "status_hint": lambda: github_actions_status(),
             "head_runs": lambda sha: head_runs(owner, name, sha),
             "merge": lambda head, method: gh_merge(url, head, method),
         }
@@ -851,8 +1691,11 @@ def forge(url, human_reviewers=()):
             "merged_branch_tip": lambda branch: gl_merged_branch_tip(host, project, branch),
             "changed_hunks": lambda old, new: gl_changed_hunks(host, project, old, new),
             "workflow_count": lambda: gl_workflow_count(host, project),
+            "has_workflow_files": lambda pr, sha: (False, None, False),
             "recent_checks": lambda base: gl_recent_checks(host, project, base),
             "workflow_runs": lambda sha: gl_workflow_runs(host, project, iid, sha),
+            "workflow_triggers": lambda pr, sha: gl_workflow_triggers(),
+            "status_hint": lambda: None,
             # The head pipeline's own status covers what Actions runs add on GitHub.
             "head_runs": lambda sha: ([], [], None),
             "merge": lambda head, method: glab_mr_merge(host, project, iid, head, method),
@@ -1248,7 +2091,8 @@ def main(argv=None, now=time.time, sleep=time.sleep):
     parser = argparse.ArgumentParser(add_help=True, description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("url")
     parser.add_argument("--head")
-    parser.add_argument("--no-ci", action="store_true")
+    parser.add_argument("--no-ci", action="store_true",
+                        help="waive missing CI from the first read (under --merge, still holds or refuses on pending/failed runs or checks; pass on your own only on non-path grounds, else with the owner's explicit waiver)")
     parser.add_argument("--reviewer", action="append", default=[])
     parser.add_argument("--human-reviewer", action="append", default=[], metavar="LOGIN",
                         help="human reviewer's login; ignore all agent-marked posts from it (repeatable)")
@@ -1293,42 +2137,129 @@ def main(argv=None, now=time.time, sleep=time.sleep):
     if not host:
         print(f"unsupported: {args.url} is neither a GitHub PR nor a GitLab MR URL", file=sys.stderr)
         return 2
-    state = {"expected": args.head, "head_seen": args.head is None, "reviews": None, "seen_at": {}, "workflows": None}
+    state = {"expected": args.head, "head_seen": args.head is None, "reviews": None,
+             "seen_at": {}, "workflows": None, "recent_checks": {}, "triggers": {}, "wf_files": {}, "ci_missing": None}
     same_authored_lines = base_sync_test(host)
+
+    def proof_key(pr, head):
+        return (head, pr["baseRefName"], pr.get("baseRefOid"), pr.get("defaultBranchName"), pr.get("defaultBranchOid"))
 
     def without_checks(pr, head):
         """Why the head has no checks to wait for, or False while some may still come."""
+        state["ci_missing"] = None
         if args.no_ci:
+            # Under --merge, --no-ci waives missing CI, not present checks.
+            if args.merge and has_checks(pr):
+                return False
             return True
         if has_checks(pr):
             return False
         if state["workflows"] is None:
             state["workflows"] = host["workflow_count"]()
+        cache_key = proof_key(pr, head)
+        seen_key = (head, pr["baseRefName"])
+        has_wf_files = None
+        wf_files_reason = None
         # No workflow and not a check on any recent head either: the repository has no CI
-        # at all, as release's step 1 defines it, and nothing is worth waiting for.
+        # at all, as release's step 1 defines it, once .github/workflows/ is proven empty
+        # or absent on head, base, and default branch.
         if state["workflows"] == 0:
-            if state.get("recent_checks") is None:
-                state["recent_checks"] = host["recent_checks"](pr["baseRefName"])
-            if state["recent_checks"] == 0 and checks_unreadable:
+            base = pr["baseRefName"]
+            recent_key = (base, pr.get("baseRefOid"))
+            if recent_key not in state["recent_checks"]:
+                state["recent_checks"][recent_key] = host["recent_checks"](base)
+            recent = state["recent_checks"][recent_key]
+            if recent == 0 and checks_unreadable:
                 # A GitHub App's check, outside Actions, is invisible to this token: no workflow
                 # and no status says nothing about whether the repository has CI.
                 raise ChecksUnreadable(
                     f"checks are unreadable with this token, and the repository has no Actions workflow and no commit "
-                    f"status on {pr['baseRefName']} or recently merged heads, so whether it has CI can't be told; "
+                    f"status on {base} or recently merged heads, so whether it has CI can't be told; "
                     f"pass --no-ci if it really has none")
-            if state["recent_checks"] == 0:
-                return f"no CI: the repository has no Actions workflow and no check on {pr['baseRefName']} or recently merged heads"
+            cached_wf = state["wf_files"].get(cache_key)
+            if cached_wf is None or (cached_wf[3] and now() - cached_wf[2] >= TRIGGER_RETRY):
+                has_wf_files, wf_files_reason, retryable = host["has_workflow_files"](pr, head)
+                cached_wf = (has_wf_files, wf_files_reason, now(), retryable)
+                state["wf_files"][cache_key] = cached_wf
+            has_wf_files, wf_files_reason = cached_wf[0], cached_wf[1]
+            if recent == 0 and has_wf_files is False:
+                return f"no CI: the repository has no Actions workflow and no check on {base} or recently merged heads"
         # External CI (a GitHub App or commit status) posts its first check some time
         # after a push, so a repository where recent heads have checks waits before it counts.
-        if now() - state["seen_at"].setdefault(head, now()) < CI_SETTLE:
+        if now() - state["seen_at"].setdefault(seen_key, now()) < CI_SETTLE:
             return False
         if state["workflows"] == 0:
-            return f"no CI: the repository has no Actions workflow and no check came in {CI_SETTLE // 60} min"
+            if state["recent_checks"][(pr["baseRefName"], pr.get("baseRefOid"))] > 0:
+                state["ci_missing"] = ("unknown", f"external checks exist on {pr['baseRefName']} or recent heads and cannot be proven to skip this head")
+                return False
+            if has_wf_files is None:
+                state["ci_missing"] = ("unknown", wf_files_reason or "could not verify absence of workflows")
+                return False
         if host["workflow_runs"](head) == 0:
-            return f"no CI for this head: no workflow ran in {CI_SETTLE // 60} min (path filters)"
+            cached = state["triggers"].get(cache_key)
+            if cached is None or (cached[3] and now() - cached[2] >= TRIGGER_RETRY):
+                verdict, detail, retryable = host["workflow_triggers"](pr, head)
+                cached = (verdict, detail, now(), retryable)
+                state["triggers"][cache_key] = cached
+            verdict, detail = cached[0], cached[1]
+            if verdict == "none-trigger-path" and args.merge:
+                state["ci_missing"] = ("none-trigger-path", detail)
+                return False
+            if verdict in ("none-trigger", "none-trigger-path"):
+                unit = "workflow" if detail == 1 else "workflows"
+                if verdict == "none-trigger-path":
+                    return f"no CI for this head: no workflow's triggers match it (path-only exemption; {detail} {unit} read)"
+                return f"no CI for this head: no workflow's triggers match it ({detail} {unit} read)"
+            state["ci_missing"] = (verdict, detail)
+            return False
         return False
 
-    def merge_when_ready(head, gates, mark):
+    def check_readiness(pr, head):
+        """One readiness decision shared by the wait loop and the --merge recheck.
+
+        Returns (ready, reasons, gates, runs, runs_failed, checks_only).
+        """
+        gates = {
+            "reviewers": reviewers,
+            "same_authored_lines": lambda o, n, at: same_authored_lines(pr, o, n, at),
+            "hunks_between": host["changed_hunks"],
+            "no_ci": without_checks(pr, head),
+        }
+        ready, reasons = evaluate(pr, **gates)
+        if state.get("ci_missing") and not has_checks(pr):
+            verdict, detail = state["ci_missing"]
+            if verdict == "some-trigger":
+                wait_msg = f"no workflow run yet for a head that {', '.join(detail)} should run on"
+            elif verdict == "none-trigger-path":
+                wait_msg = "no workflow run, and the head is exempt only because its files match no path filter"
+            else:
+                wait_msg = f"no workflow run yet for a head whose workflows could not be read ({detail})"
+            reasons = [wait_msg if r == "no checks reported yet" else r for r in reasons]
+        checks_only = not ready and approval_state(
+            pr, gates["reviewers"], gates["same_authored_lines"], gates["hunks_between"]
+        )[0] and blocking_threads(pr, gates["reviewers"]) == 0 and has_checks(pr) and checks_still_running(pr)
+        runs_failed, runs_seen = [], []
+
+        def runs():
+            if not runs_seen:
+                runs_seen.append(host["head_runs"](head))
+            return runs_seen[0]
+
+        if ready and (not args.no_ci or args.merge):
+            running, runs_failed, oldest = runs()
+            if running:
+                ready = False
+                checks_only = True
+                reasons.append("workflow runs still active: " + ", ".join(sorted(set(running))[:5]))
+            elif runs_failed:
+                ready = False
+                reasons.append("workflow runs not green: " + ", ".join(sorted(runs_failed)[:5]))
+            elif oldest is not None and now() - oldest < RUN_SETTLE:
+                ready = False
+                reasons.append(f"runs for this head are under {RUN_SETTLE // 60} min old; another workflow may still start")
+        return ready, reasons, gates, runs, runs_failed, checks_only
+
+    def merge_when_ready(head, mark):
         """The exit-0 path with --merge: recheck, merge with the head guard, then confirm."""
         def refused(reason):
             # The mark lets a re-armed waiter (--refused) hold until the PR moves, so a
@@ -1351,17 +2282,9 @@ def main(argv=None, now=time.time, sleep=time.sleep):
             return refused(f"head moved to {pr['headRefOid']}")
         if not args.merge_rfc and RFC_TITLE.search(pr.get("title") or ""):
             return refused("it is titled [RFC]; only the owner merges it")
-        ready, reasons = evaluate(
-            pr, no_ci=gates["no_ci"], reviewers=gates["reviewers"],
-            same_authored_lines=lambda old, new, at: same_authored_lines(pr, old, new, at),
-            hunks_between=host["changed_hunks"],
-        )
+        ready, reasons, *_ = check_readiness(pr, head)
         if not ready:
             return refused("not ready on the recheck: " + "; ".join(reasons))
-        if not args.no_ci:
-            running, runs_failed, _ = host["head_runs"](head)
-            if running or runs_failed:
-                return refused("CI still active or not green: " + ", ".join(sorted(set(running + runs_failed))[:5]))
         try:
             merged = host["merge"](head, args.merge_method)
         except subprocess.SubprocessError as e:
@@ -1445,37 +2368,14 @@ def main(argv=None, now=time.time, sleep=time.sleep):
             return (None, "no new review activity"), mark
         if not state["head_seen"]:
             return (None, f"head {state['expected'][:12]} not on the PR yet"), mark
-        gates["no_ci"] = without_checks(pr, head)
-        ready, reasons = evaluate(pr, **gates)
-        state["checks_only"] = not ready and approval_state(
-            pr, gates["reviewers"], gates["same_authored_lines"], gates["hunks_between"]
-        )[0] and blocking_threads(pr, gates["reviewers"]) == 0 and has_checks(pr) and checks_still_running(pr)
-        runs_failed, runs_seen = [], []
-
-        def runs():
-            if not runs_seen:
-                runs_seen.append(host["head_runs"](head))
-            return runs_seen[0]
-
-        if ready and not args.no_ci:
-            running, runs_failed, oldest = runs()
-            if running:
-                ready = False
-                state["checks_only"] = True
-                reasons.append("workflow runs still active: " + ", ".join(sorted(set(running))[:5]))
-            elif runs_failed:
-                ready = False
-                reasons.append("workflow runs not green: " + ", ".join(sorted(runs_failed)[:5]))
-            elif oldest is not None and now() - oldest < RUN_SETTLE:
-                ready = False
-                reasons.append(f"runs for this head are under {RUN_SETTLE // 60} min old; another workflow may still start")
+        ready, reasons, gates, runs, runs_failed, state["checks_only"] = check_readiness(pr, head)
         if ready and mark <= args.refused:
             ready = False
             reasons.append(f"ready was refused at {iso(args.refused)}; no activity since")
         if ready:
             line = f"ready: {args.url} at {head}: " + "; ".join(reasons) + f"; activity {iso(mark)}"
             if args.merge:
-                return merge_when_ready(head, gates, mark), mark
+                return merge_when_ready(head, mark), mark
             return (0, line), mark
         # A run that ended unsuccessfully clears by no one's hand, as a failed check doesn't.
         if new_reviews and (runs_failed or not only_approvals(pr, state["seen"], **gates)):
@@ -1485,10 +2385,24 @@ def main(argv=None, now=time.time, sleep=time.sleep):
         if not gates["no_ci"] and cancel_candidates(pr, now()):
             running, runs_failed, _ = runs()
             abandoned = abandoned_cancels(pr, runs_failed, running, now())
-        failures = [] if gates["no_ci"] else hard_failures(pr, runs_failed, abandoned)
+        failures = hard_failures(pr, runs_failed, abandoned) if (not gates["no_ci"] or (args.merge and runs_failed)) else []
         reasons += abandoned
         if failures and mark > args.after:
             return (16, f"ci failed: {args.url} at {head}: " + "; ".join(reasons) + f"; activity {iso(mark)}"), mark
+        if state.get("ci_missing"):
+            verdict, detail = state["ci_missing"]
+            if verdict == "none-trigger-path" or now() - state["seen_at"][(head, pr["baseRefName"])] >= CI_MISSING_LIMIT:
+                mins = CI_MISSING_LIMIT // 60
+                if verdict == "none-trigger-path":
+                    why = "no workflow run, and the head is exempt only by path filters, which cannot rule out a late fallback run; re-arm the same waiter to wait for a run or get the owner's explicit waiver (--no-ci) for this head"
+                elif verdict == "some-trigger":
+                    why = f"no workflow run after {mins} min although {', '.join(detail)} should run on it"
+                else:
+                    why = f"no workflow run after {mins} min and workflows could not be proven to skip it: {detail}"
+                hint = host["status_hint"]()
+                if hint:
+                    why += f" ({hint})"
+                return (19, f"ci missing: {args.url} at {head}: {why}; activity {iso(mark)}"), mark
         return (None, "; ".join(reasons)), mark
 
     mark, step, failures, waiting = 0.0, 0, 0, "nothing read yet"

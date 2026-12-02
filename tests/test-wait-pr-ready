@@ -483,7 +483,8 @@ class MergeFake:
 
 class Loop(unittest.TestCase):
     def run_main(self, reads, args=(), clock_step=0, workflows=1, runs=1, head=(), recent_checks=1, url=URL,
-                 start="2026-10-15T10:00:00Z", stderr=None, gh=None):
+                 start="2026-10-15T10:00:00Z", stderr=None, gh=None, triggers=None, status_hint=None,
+                 has_workflow_files=None):
         """Feeds main() one PR per read; each sleep advances the fake clock by its wait plus clock_step.
         workflows and runs are what the Actions API reports for the repository and the head,
         recent_checks how many recent heads carry checks;
@@ -504,13 +505,25 @@ class Loop(unittest.TestCase):
             clock[0] += seconds + clock_step
 
         head = iter(head)
-        originals = w.read_pr, w.workflow_count, w.recent_checks, w.workflow_runs, w.head_runs, w.gl_read_mr, w.gh
+        originals = (w.read_pr, w.workflow_count, w.recent_checks, w.workflow_runs, w.head_runs,
+                     w.gl_read_mr, w.gl_workflow_count, w.gl_recent_checks, w.gl_workflow_runs,
+                     w.gh, w.gh_workflow_triggers, w.gh_has_workflow_files, w.github_actions_status)
         w.read_pr = read_pr
         w.gl_read_mr = read_pr
         w.workflow_count = lambda *_: workflows
         w.recent_checks = lambda *_: recent_checks
-        w.workflow_runs = lambda *_: runs
+        w.workflow_runs = lambda *_: runs() if callable(runs) else runs
+        w.gl_workflow_count = lambda *_: workflows
+        w.gl_recent_checks = lambda *_: recent_checks
+        w.gl_workflow_runs = lambda *_: runs() if callable(runs) else runs
         w.head_runs = lambda *_: next(head, ([], [], w.ts("2026-10-15T09:00:00Z")))
+        if triggers is not None:
+            w.gh_workflow_triggers = triggers if callable(triggers) else (lambda *_: triggers)
+        if has_workflow_files is not None:
+            w.gh_has_workflow_files = has_workflow_files if callable(has_workflow_files) else (lambda *_: has_workflow_files)
+        elif workflows == 0:
+            w.gh_has_workflow_files = lambda *_: (False, None, False)
+        w.github_actions_status = (status_hint if callable(status_hint) else (lambda: status_hint))
         if gh is not None:
             w.gh = gh
         out = io.StringIO()
@@ -518,7 +531,9 @@ class Loop(unittest.TestCase):
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(stderr if stderr is not None else io.StringIO()):
                 code = w.main([url, *args], now=lambda: clock[0], sleep=sleep)
         finally:
-            w.read_pr, w.workflow_count, w.recent_checks, w.workflow_runs, w.head_runs, w.gl_read_mr, w.gh = originals
+            (w.read_pr, w.workflow_count, w.recent_checks, w.workflow_runs, w.head_runs,
+             w.gl_read_mr, w.gl_workflow_count, w.gl_recent_checks, w.gl_workflow_runs,
+             w.gh, w.gh_workflow_triggers, w.gh_has_workflow_files, w.github_actions_status) = originals
         return code, out.getvalue(), waits
 
     def test_an_owed_thread_on_the_first_read_wakes_both_modes(self):
@@ -729,11 +744,11 @@ class Loop(unittest.TestCase):
         finally:
             w.gh = original
 
-    def test_a_repository_without_workflows_needs_no_checks_once_none_came(self):
-        code, out, waits = self.run_main([self.unchecked()] * 20, workflows=0, runs=0, recent_checks=1)
-        self.assertEqual(code, 0)
-        self.assertIn("no check came in", out)
-        self.assertGreaterEqual(sum(waits), w.CI_SETTLE)
+    def test_a_repository_without_workflows_but_external_checks_exits_19_when_none_come(self):
+        code, out, waits = self.run_main([self.unchecked()] * 30, workflows=0, runs=0, recent_checks=1)
+        self.assertEqual(code, 19, out)
+        self.assertIn("external checks exist on master or recent heads", out)
+        self.assertGreaterEqual(sum(waits), w.CI_MISSING_LIMIT)
 
     def test_an_external_check_that_arrives_late_is_waited_for(self):
         pending = self.unchecked()
@@ -742,10 +757,12 @@ class Loop(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertNotIn("no Actions workflow", out)
 
-    def test_a_head_no_workflow_ran_for_is_ready_once_ci_had_time_to_start(self):
-        code, out, waits = self.run_main([self.unchecked()] * 20, runs=0)
-        self.assertEqual(code, 0)
-        self.assertIn("no workflow ran", out)
+    def test_a_head_no_workflow_ran_for_is_ready_once_proven_to_skip(self):
+        code, out, waits = self.run_main(
+            [self.unchecked()] * 20, runs=0, triggers=("none-trigger", 2, False),
+        )
+        self.assertEqual(code, 0, out)
+        self.assertIn("no workflow's triggers match it (2 workflows read)", out)
         self.assertGreaterEqual(sum(waits), w.CI_SETTLE)
 
     def test_a_head_whose_workflows_ran_still_waits_for_their_checks(self):
@@ -1792,16 +1809,36 @@ def run_row(name, status="completed", conclusion="success", number=1, workflow=1
     return "\t".join([str(workflow), str(number), name, status, conclusion, created, updated])
 
 
+_SAME_AS_HEAD = object()
+
+
 class FakeGh:
     """Stands in for w.gh: answers GraphQL reads in turn, and Actions and status reads per poll.
-    runs and statuses hold one list of printed rows per poll (the last repeats)."""
+    runs and statuses hold one list of printed rows per poll (the last repeats).
+    workflow_files may be {name: content} (same for all refs) or per-ref via base_workflow_files."""
 
-    def __init__(self, graphql, runs=(), statuses=(), workflows=1):
+    def __init__(self, graphql, runs=(), statuses=(), workflows=1, workflow_files=None,
+                 base_workflow_files=_SAME_AS_HEAD, ref_workflow_files=None, pr_files=None,
+                 workflow_states=None, extra_entries=()):
         self.graphql, self.runs, self.statuses, self.workflows = list(graphql), list(runs), list(statuses), workflows
+        self.workflow_files = workflow_files
+        self.base_workflow_files = base_workflow_files
+        self.ref_workflow_files = dict(ref_workflow_files) if ref_workflow_files is not None else None
+        self.pr_files = pr_files
+        self.workflow_states = workflow_states
+        self.extra_entries = list(extra_entries)
         self.polls, self.queries, self.requests = 0, [], []
 
+    def _files_for_ref(self, ref):
+        if self.ref_workflow_files is not None and ref in self.ref_workflow_files:
+            return self.ref_workflow_files[ref]
+        if self.base_workflow_files is not _SAME_AS_HEAD and ref != HEAD:
+            return self.base_workflow_files
+        return self.workflow_files
+
     def __call__(self, args, stdin=None):
-        self.requests.append(args[1])
+        path = next((a for a in args[1:] if not a.startswith("-") and a != "Accept: application/vnd.github.raw"), args[1])
+        self.requests.append(path)
         if args[1] == "graphql":
             self.queries.append(args[3])
             self.polls += 1
@@ -1810,9 +1847,37 @@ class FakeGh:
                 return subprocess.CompletedProcess([], 1, "", body)
             errors = body.get("errors")
             return subprocess.CompletedProcess([], 1 if errors else 0, json.dumps(body), errors[0]["message"] if errors else "")
-        if "/actions/workflows" in args[1]:
+        if "/pulls/" in path and "/files" in path:
+            if self.pr_files is None:
+                return subprocess.CompletedProcess([], 1, "", "pr files unavailable")
+            if isinstance(self.pr_files, Exception):
+                raise self.pr_files
+            page = int(path.split("&page=")[1].split("&")[0]) if "&page=" in path else 1
+            start = (page - 1) * 100
+            chunk = self.pr_files[start : start + 100]
+            return subprocess.CompletedProcess([], 0, json.dumps(chunk), "")
+        if "/contents/.github/workflows?" in path:
+            ref = w.urllib.parse.unquote(path.split("ref=", 1)[1])
+            files = self._files_for_ref(ref)
+            if files is None:
+                return subprocess.CompletedProcess([], 1, "", "HTTP 404: Not Found")
+            entries = [{"name": name, "path": f".github/workflows/{name}", "type": "file"}
+                       for name in files] + self.extra_entries
+            return subprocess.CompletedProcess([], 0, json.dumps(entries), "")
+        if "/contents/.github/workflows/" in path:
+            name = w.urllib.parse.unquote(path.split("/contents/.github/workflows/")[1].split("?")[0])
+            ref = w.urllib.parse.unquote(path.split("ref=", 1)[1])
+            files = self._files_for_ref(ref)
+            if files is None or name not in files:
+                return subprocess.CompletedProcess([], 1, "", "HTTP 404: Not Found")
+            return subprocess.CompletedProcess([], 0, files[name], "")
+        if "/actions/workflows" in path:
+            if "per_page=" in path and self.workflow_states is not None:
+                body = {"workflows": [{"path": f".github/workflows/{k}", "state": v}
+                                      for k, v in self.workflow_states.items()]}
+                return subprocess.CompletedProcess([], 0, json.dumps(body), "")
             return subprocess.CompletedProcess([], 0, str(self.workflows), "")
-        rows = self.runs if "/actions/runs" in args[1] else self.statuses
+        rows = self.runs if "/actions/runs" in path else self.statuses
         rows = rows[min(self.polls, len(rows)) - 1] if rows else []
         if "total_count" in args[-1]:
             return subprocess.CompletedProcess([], 0, str(len(rows)), "")
@@ -1844,13 +1909,14 @@ class UnreadableChecks(unittest.TestCase):
             waits.append(seconds)
             clock[0] += seconds
 
-        original = w.gh
+        original = w.gh, w.github_actions_status
         w.gh = fake
+        w.github_actions_status = lambda: None
         try:
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(stderr):
                 code = w.main([URL, *args], now=lambda: clock[0], sleep=sleep)
         finally:
-            w.gh = original
+            w.gh, w.github_actions_status = original
         return code, out.getvalue(), stderr.getvalue(), waits
 
     def bare(self, pr=None):
@@ -1902,12 +1968,21 @@ class UnreadableChecks(unittest.TestCase):
                 outcome = self.run_main(fake)
                 self.assertEqual(outcome[0], code, outcome[1])
 
-    def test_a_head_without_runs_or_statuses_has_no_ci_yet(self):
-        fake = FakeGh([refused()] + [self.bare()] * 300)
+    def test_a_head_without_runs_or_statuses_needs_trigger_proof(self):
+        wf = "on:\n  pull_request:\n    paths:\n      - 'src/**'\n"
+        fake = FakeGh([refused()] + [self.bare()] * 300,
+                      workflow_files={"ci.yml": wf}, pr_files=[{"filename": "README.md"}])
         code, out, stderr, _ = self.run_main(fake)
         self.assertEqual(code, 0, out)
-        self.assertIn("no CI for this head", out)
+        self.assertIn("no CI for this head: no workflow's triggers match it", out)
         self.assertIn("no checks reported yet", stderr)
+
+        w.checks_unreadable = False
+        unfiltered = FakeGh([refused()] + [self.bare()] * 300,
+                            workflow_files={"ci.yml": "on: pull_request\n"}, pr_files=[{"filename": "README.md"}])
+        code, out, _, _ = self.run_main(unfiltered)
+        self.assertEqual(code, 19, out)
+        self.assertIn("ci.yml", out)
 
     def test_a_repository_without_workflows_or_statuses_is_not_taken_for_one_without_ci(self):
         # Its CI may be a GitHub App's check, which this token can't see.
@@ -1967,6 +2042,1057 @@ class UnreadableChecks(unittest.TestCase):
         finally:
             w.gh = original
         self.assertNotIn("statusCheckRollup", fake.queries[1])
+
+
+class WorkflowTriggerReader(unittest.TestCase):
+    def test_valid_on_snippets(self):
+        cases = [
+            ("on: push\n", {"push": {}}),
+            ("on: 'pull_request'\n", {"pull_request": {}}),
+            ('on: "pull_request_target" # comment\n', {"pull_request_target": {}}),
+            ("on: [push, pull_request]\n", {"push": {}, "pull_request": {}}),
+            ("on: ['push', \"pull_request\"] # inline\n", {"push": {}, "pull_request": {}}),
+            ('"on": push\n', {"push": {}}),
+            ("'on': [push, workflow_dispatch]\n", {"push": {}, "workflow_dispatch": {}}),
+            ("on:\n  - push\n  - pull_request # comment\n", {"push": {}, "pull_request": {}}),
+            (
+                "---\nname: CI\non:\n  pull_request:\n    branches: [master, 'release/**']\n"
+                "    paths:\n      - 'src/**'\n      - '!src/**/*.md' # exclude docs\n"
+                "    types: [opened, synchronize]\n"
+                "  workflow_dispatch:\n    inputs:\n      env:\n        type: choice\n        options: [a, b]\n"
+                "jobs:\n  test:\n    runs-on: ubuntu-latest\n",
+                {
+                    "pull_request": {
+                        "branches": ["master", "release/**"],
+                        "paths": ["src/**", "!src/**/*.md"],
+                        "types": ["opened", "synchronize"],
+                    },
+                    "workflow_dispatch": {},
+                },
+            ),
+            (
+                "on:\n  push:\n    branches:\n    - main\n    paths-ignore:\n    - 'docs/**'\n",
+                {"push": {"branches": ["main"], "paths-ignore": ["docs/**"]}},
+            ),
+            (
+                "on:\n  pull_request: null\n  push: {}\n",
+                {"pull_request": {}, "push": {}},
+            ),
+            (
+                "on:\n  pull_request:\n    types: opened\n",
+                {"pull_request": {"types": ["opened"]}},
+            ),
+            (
+                "on:\n  pull_request:\n    branches: [\n      master,\n      main,\n    ]\n",
+                {"pull_request": {"branches": ["master", "main"]}},
+            ),
+            (
+                "on:\n  pull_request:\n    paths:\n      - 'a#b.txt' # hash inside quotes\n      - foo#bar.txt # hash without leading space\n",
+                {"pull_request": {"paths": ["a#b.txt", "foo#bar.txt"]}},
+            ),
+        ]
+        for snippet, expected in cases:
+            with self.subTest(snippet=snippet):
+                self.assertEqual(w.parse_workflow_on(snippet), expected)
+
+    def test_unsupported_or_ambiguous_yaml_is_rejected(self):
+        cases = [
+            "name: no-on\njobs: {}\n",
+            "on: &anchor\n  pull_request:\n",
+            "on:\n  pull_request:\n    paths: &p\n      - src/**\n",
+            "on:\n  pull_request:\n    paths:\n      - *shared\n",
+            "on:\n  pull_request:\n    branches: [${{ vars.BRANCH }}]\n",
+            "on:\n  pull_request:\n    unknown-key:\n      - foo\n",
+            "on:\n  pull_request:\n    paths: [src/**]\n    paths-ignore: [docs/**]\n",
+            "on:\n  push:\n    branches: [main]\n    branches-ignore: [dev]\n",
+            "on: push\n---\non: pull_request\n",
+            "on: push\n...\n",
+            "on:\n\tpush:\n",
+            "on:\n  pull_request:\n    paths:\n      - a\n        - b\n",
+            "on:\n  pull_request:\n    paths:\n      - !docs/**\n",
+            "on: { push: { branches: [main] } }\n",
+            "on: push\non: pull_request\n",
+            "on:\n  pull_request:\n    <<: *defaults\n",
+            "on: []\n",
+            "on:\n  pull_request:\n    types: null\n",
+            "on:\n  pull_request:\n    types: ~\n",
+            "on:\n  pull_request:\n    types: []\n",
+            "on:\n  pull_request:\n    types:\n",
+            "on:\n  pull_request:\n    types: ''\n",
+            "on:\n  pull_request:\n    branches: []\n",
+            "on:\n  pull_request:\n    branches: null\n",
+            "on:\n  pull_request:\n    branches-ignore: []\n",
+            "on:\n  pull_request:\n    paths: []\n",
+            "on:\n  pull_request:\n    paths: ~\n",
+            "on:\n  pull_request:\n    paths-ignore: []\n",
+            "on: Pull_Request\n",
+            "on: [PUSH]\n",
+            "on:\n  custom_unknown_event:\n",
+            "on: create\n",
+        ]
+        for snippet in cases:
+            with self.subTest(snippet=snippet):
+                with self.assertRaises(w.WorkflowParseError):
+                    w.parse_workflow_on(snippet)
+
+
+class FilterPatternMatcher(unittest.TestCase):
+    def test_github_cheat_sheet_patterns(self):
+        cases = [
+            ("Octo*", "Octocat", True),
+            ("Octo*", "Octo/cat", False),
+            ("*.js", "index.js", True),
+            ("*.js", "src/index.js", False),
+            ("releases/**", "releases/v1", True),
+            ("releases/**", "releases/v1/alpha", True),
+            ("releases/**", "release/v1", False),
+            ("**/*.js", "index.js", True),
+            ("**/*.js", "src/index.js", True),
+            ("**/*.js", "a/b/c/index.js", True),
+            ("a/**/b", "a/b", True),
+            ("a/**/b", "a/x/b", True),
+            ("a/**/b", "a/x/y/b", True),
+            ("a/**/b", "ax/b", False),
+            ("ca?t", "cat", True),
+            ("ca?t", "ct", True),
+            ("ca?t", "caat", False),
+            ("cat+", "cat", True),
+            ("cat+", "catt", True),
+            ("cat+", "cattt", True),
+            ("cat+", "ca", False),
+            ("[CB]at", "Cat", True),
+            ("[CB]at", "Bat", True),
+            ("[CB]at", "Mat", False),
+            ("[1-2]00", "100", True),
+            ("[1-2]00", "200", True),
+            ("[1-2]00", "300", False),
+            ("releases/**-alpha", "releases/v1/2-alpha", True),
+            (r"a\*b", "a*b", True),
+            (r"a\*b", "axb", False),
+            ("**", "a\nb", True),
+        ]
+        for pattern, value, expected in cases:
+            with self.subTest(pattern=pattern, value=value):
+                self.assertEqual(w.match_filter_pattern(pattern, value), expected)
+
+    def test_negation_order_both_ways(self):
+        self.assertFalse(w.admits_value(["**", "!docs/**"], "docs/readme.md"))
+        self.assertTrue(w.admits_value(["**", "!docs/**"], "src/app.py"))
+        self.assertTrue(w.admits_value(["!docs/**", "**"], "docs/readme.md"))
+        with self.assertRaises(w.PatternError):
+            w.admits_value(["docs/**", "!docs/keep.md"], "docs/keep.md", ignore=True)
+        with self.assertRaises(w.PatternError):
+            w.admits_value(["!main"], "main", ignore=True)
+
+    def test_unsupported_pattern_constructs_raise(self):
+        for pat in ("?foo", "+foo", "a**?b", "a***b", "[!a-z]", "[^a-z]", "[]", "[a-Z]", "{a,b}", "a\\"):
+            with self.subTest(pat=pat):
+                with self.assertRaises(w.PatternError):
+                    w.compile_filter_pattern(pat)
+
+
+class WorkflowTriggerProof(unittest.TestCase):
+    def unchecked_pr(self, base="master", head_branch="feat", is_fork=False, *,
+                     base_oid=None, default_branch=None, default_oid=None,
+                     changed_files=None, commit_count=None):
+        commits = {"nodes": [{"commit": {"oid": HEAD, "committedDate": "2026-10-15T09:00:00Z", "statusCheckRollup": None}}]}
+        if commit_count is not None:
+            commits["totalCount"] = commit_count
+        extra = {}
+        if base_oid is not None:
+            extra["baseRefOid"] = base_oid
+        if default_branch is not None:
+            extra["defaultBranchName"] = default_branch
+        if default_oid is not None:
+            extra["defaultBranchOid"] = default_oid
+        if changed_files is not None:
+            extra["changedFiles"] = changed_files
+        return ready_pr(
+            baseRefName=base,
+            headRefName=head_branch,
+            isCrossRepository=is_fork,
+            commits=commits,
+            **extra,
+        )
+
+    def run_with_gh(self, prs, workflow_files, pr_files, *, args=(), runs=0, status_hint=None,
+                    workflow_states=None, merge_fake=None,
+                    base_workflow_files=_SAME_AS_HEAD, ref_workflow_files=None,
+                    extra_entries=(), workflow_count=None, recent_checks=0, head_runs=None):
+        fake = FakeGh([], workflow_files=workflow_files, base_workflow_files=base_workflow_files,
+                      ref_workflow_files=ref_workflow_files, pr_files=pr_files,
+                      workflow_states=workflow_states, extra_entries=extra_entries)
+        reads = iter(prs)
+        clock = [w.ts("2026-10-15T10:00:00Z")]
+        waits = []
+        stderr = io.StringIO()
+        out = io.StringIO()
+
+        def read_pr(*_):
+            return copy.deepcopy(next(reads))
+
+        def sleep(seconds):
+            waits.append(seconds)
+            clock[0] += seconds
+
+        def gh_dispatch(cmd, stdin=None):
+            if merge_fake is not None and cmd[0] == "pr" and cmd[1] == "merge":
+                return merge_fake(cmd, stdin)
+            return fake(cmd, stdin)
+
+        originals = (w.read_pr, w.workflow_count, w.recent_checks, w.workflow_runs, w.head_runs,
+                     w.gh, w.github_actions_status)
+        w.read_pr = read_pr
+        if workflow_count is not None:
+            w.workflow_count = lambda *_: workflow_count
+        else:
+            w.workflow_count = lambda *_: len(workflow_files) if workflow_files is not None else 1
+        w.recent_checks = (lambda *_: recent_checks()) if callable(recent_checks) else (lambda *_: recent_checks)
+        w.workflow_runs = lambda *_: runs() if callable(runs) else runs
+        head_iter = iter(head_runs) if isinstance(head_runs, list) else None
+        w.head_runs = (
+            (lambda *_: next(head_iter)) if head_iter is not None
+            else (head_runs if callable(head_runs) else (lambda *_: ([], [], w.ts("2026-10-15T09:00:00Z"))))
+        )
+        w.gh = gh_dispatch
+        w.github_actions_status = status_hint if callable(status_hint) else (lambda: status_hint)
+        try:
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(stderr):
+                code = w.main([URL, *args], now=lambda: clock[0], sleep=sleep)
+        finally:
+            (w.read_pr, w.workflow_count, w.recent_checks, w.workflow_runs, w.head_runs,
+             w.gh, w.github_actions_status) = originals
+        return code, out.getvalue(), stderr.getvalue(), waits, fake
+
+    def test_unfiltered_pull_request_waits_then_exits_19_and_never_merges(self):
+        merged = MergeFake()
+        code, out, stderr, waits, _ = self.run_with_gh(
+            [self.unchecked_pr()] * 30,
+            {"ci.yml": "on: pull_request\n"},
+            [{"filename": "README.md"}],
+            args=["--merge"],
+            merge_fake=merged,
+        )
+        self.assertEqual(code, 19, out)
+        self.assertIn("ci missing:", out)
+        self.assertIn("no workflow run after 30 min although ci.yml should run on it", out)
+        self.assertIn("; activity 2026-10-15T10:00:00Z", out)
+        self.assertIn("no workflow run yet for a head that ci.yml should run on", stderr)
+        self.assertGreaterEqual(sum(waits), w.CI_MISSING_LIMIT)
+        self.assertEqual(merged.merge_calls, [])
+
+    def test_all_workflows_path_filtered_excluding_diff_exits_0_after_ci_settle(self):
+        wf = "on:\n  pull_request:\n    paths:\n      - 'src/**'\n"
+        code, out, _, waits, _ = self.run_with_gh(
+            [self.unchecked_pr()] * 20, {"ci.yml": wf}, [{"filename": "docs/guide.md"}],
+        )
+        self.assertEqual(code, 0, out)
+        self.assertIn("no CI for this head: no workflow's triggers match it (path-only exemption; 1 workflow read)", out)
+        self.assertGreaterEqual(sum(waits), w.CI_SETTLE)
+        self.assertLess(sum(waits), w.CI_MISSING_LIMIT)
+
+    def test_path_filter_matching_diff_waits_then_exits_19(self):
+        wf = "on:\n  pull_request:\n    paths:\n      - 'src/**'\n"
+        code, out, _, waits, _ = self.run_with_gh(
+            [self.unchecked_pr()] * 30, {"ci.yml": wf}, [{"filename": "src/lib.rs"}],
+        )
+        self.assertEqual(code, 19, out)
+        self.assertIn("ci.yml should run on it", out)
+        self.assertGreaterEqual(sum(waits), w.CI_MISSING_LIMIT)
+
+    def test_paths_ignore_all_vs_some(self):
+        wf = "on:\n  pull_request:\n    paths-ignore:\n      - 'docs/**'\n      - '*.md'\n"
+        code, out, _, _, _ = self.run_with_gh(
+            [self.unchecked_pr()] * 20, {"ci.yml": wf}, [{"filename": "docs/a.md"}, {"filename": "README.md"}],
+        )
+        self.assertEqual(code, 0, out)
+
+        code, out, _, _, _ = self.run_with_gh(
+            [self.unchecked_pr()] * 30, {"ci.yml": wf}, [{"filename": "docs/a.md"}, {"filename": "src/main.py"}],
+        )
+        self.assertEqual(code, 19, out)
+        self.assertIn("ci.yml", out)
+
+    def test_push_master_only_on_feature_branch_proves_none(self):
+        wf = "on:\n  push:\n    branches: [master]\n"
+        code, out, _, _, _ = self.run_with_gh(
+            [self.unchecked_pr(base="master", head_branch="feature/x")] * 20,
+            {"deploy.yml": wf},
+            [{"filename": "src/main.py"}],
+        )
+        self.assertEqual(code, 0, out)
+
+    def test_workflow_dispatch_only_proves_none(self):
+        wf = "on:\n  workflow_dispatch:\n    inputs:\n      env:\n        default: prod\n"
+        code, out, _, _, _ = self.run_with_gh(
+            [self.unchecked_pr()] * 20, {"manual.yml": wf}, [{"filename": "src/main.py"}],
+        )
+        self.assertEqual(code, 0, out)
+
+    def test_pull_request_branches_filter(self):
+        wf = "on:\n  pull_request:\n    branches:\n      - 'release/**'\n"
+        code, out, _, _, _ = self.run_with_gh(
+            [self.unchecked_pr(base="master")] * 20, {"rel.yml": wf}, [{"filename": "src/main.py"}],
+        )
+        self.assertEqual(code, 0, out)
+
+        code, out, _, _, _ = self.run_with_gh(
+            [self.unchecked_pr(base="release/1.2")] * 30, {"rel.yml": wf}, [{"filename": "src/main.py"}],
+        )
+        self.assertEqual(code, 19, out)
+        self.assertIn("rel.yml", out)
+
+    def test_negated_paths_patterns_in_workflow(self):
+        wf_excl = "on:\n  pull_request:\n    paths:\n      - '**'\n      - '!docs/**'\n"
+        code, _, _, _, _ = self.run_with_gh(
+            [self.unchecked_pr()] * 20, {"ci.yml": wf_excl}, [{"filename": "docs/notes.md"}],
+        )
+        self.assertEqual(code, 0)
+
+        wf_incl = "on:\n  pull_request:\n    paths:\n      - '!docs/**'\n      - '**'\n"
+        code, out, _, _, _ = self.run_with_gh(
+            [self.unchecked_pr()] * 30, {"ci.yml": wf_incl}, [{"filename": "docs/notes.md"}],
+        )
+        self.assertEqual(code, 19, out)
+
+    def test_unparseable_workflow_is_unknown_and_exits_19(self):
+        for wf, expected_fragment in (
+            ("on:\n  pull_request:\n    paths: &p\n      - src/**\n", "ci.yml:"),
+            ("on:\n  pull_request:\n    branches: [${{ vars.MAIN }}]\n", "expressions in on:"),
+        ):
+            with self.subTest(wf=wf):
+                code, out, stderr, _, _ = self.run_with_gh(
+                    [self.unchecked_pr()] * 30, {"ci.yml": wf}, [{"filename": "README.md"}],
+                )
+                self.assertEqual(code, 19, out)
+                self.assertIn("could not be proven to skip it:", out)
+                self.assertIn(expected_fragment, out)
+                self.assertIn("whose workflows could not be read", stderr)
+
+    def test_run_appearing_late_before_limit_takes_normal_checks_path(self):
+        # 8 unchecked reads (~14 min, past CI_SETTLE and before CI_MISSING_LIMIT), then green check lands.
+        prs = [self.unchecked_pr()] * 8 + [ready_pr()]
+        code, out, stderr, waits, _ = self.run_with_gh(
+            prs, {"ci.yml": "on: pull_request\n"}, [{"filename": "src/app.py"}],
+        )
+        self.assertEqual(code, 0, out)
+        self.assertIn("1 checks green", out)
+        self.assertIn("that ci.yml should run on", stderr)
+        self.assertGreaterEqual(sum(waits), w.CI_SETTLE)
+        self.assertLess(sum(waits), w.CI_MISSING_LIMIT)
+
+    def test_push_with_tags_only_and_push_with_path_filters(self):
+        tags_only = "on:\n  push:\n    tags: ['v*']\n"
+        code, _, _, _, _ = self.run_with_gh(
+            [self.unchecked_pr()] * 20, {"tag.yml": tags_only}, [{"filename": "src/a.py"}],
+        )
+        self.assertEqual(code, 0)
+
+        # Push with path filters on an admitted branch is always unknown, even on a docs-only PR.
+        push_paths = "on:\n  push:\n    paths: ['src/**']\n"
+        for changed in ([{"filename": "README.md"}], [{"filename": "src/a.py"}]):
+            with self.subTest(changed=changed):
+                code, out, _, _, _ = self.run_with_gh(
+                    [self.unchecked_pr()] * 30, {"ci.yml": push_paths}, changed,
+                )
+                self.assertEqual(code, 19, out)
+                self.assertIn("push trigger has path filters", out)
+
+        # Push with path filters whose branch filter excludes the head branch still proves skip.
+        push_other_branch = "on:\n  push:\n    branches: [master]\n    paths: ['src/**']\n"
+        code, out, _, _, _ = self.run_with_gh(
+            [self.unchecked_pr(head_branch="feature/x")] * 20,
+            {"ci.yml": push_other_branch},
+            [{"filename": "src/a.py"}],
+        )
+        self.assertEqual(code, 0, out)
+
+    def test_fork_pr_reads_base_ref_and_ignores_push(self):
+        wf = "on:\n  push:\n"
+        code, out, _, _, fake = self.run_with_gh(
+            [self.unchecked_pr(base="master", is_fork=True)] * 20,
+            {"ci.yml": wf},
+            [{"filename": "src/a.py"}],
+        )
+        self.assertEqual(code, 0, out)
+        self.assertTrue(any("contents/.github/workflows?ref=master" in r for r in fake.requests), fake.requests)
+
+    def test_disabled_workflow_is_skipped(self):
+        code, out, _, _, _ = self.run_with_gh(
+            [self.unchecked_pr()] * 20,
+            {"ci.yml": "on: pull_request\n"},
+            [{"filename": "src/a.py"}],
+            workflow_states={"ci.yml": "disabled_manually"},
+        )
+        self.assertEqual(code, 0, out)
+
+    def test_3000_file_limit_and_1000_commit_limit_boundaries(self):
+        wf = "on:\n  pull_request:\n    paths: ['src/**']\n"
+        # 3,000 docs files is within GitHub's documented limit -> proven skip (exit 0).
+        at_limit = [{"filename": f"docs/f{i}.md"} for i in range(3000)]
+        code, out, _, _, _ = self.run_with_gh([self.unchecked_pr()] * 20, {"ci.yml": wf}, at_limit)
+        self.assertEqual(code, 0, out)
+
+        # 3,001 files via pagination -> unknown (exit 19).
+        over_limit = [{"filename": f"docs/f{i}.md"} for i in range(3001)]
+        code, out, _, _, _ = self.run_with_gh([self.unchecked_pr()] * 30, {"ci.yml": wf}, over_limit)
+        self.assertEqual(code, 19, out)
+        self.assertIn("more than 3000 files", out)
+
+        # GraphQL changedFiles > 3000 also catches PRs past the REST endpoint's 3,000-file cap.
+        code, out, _, _, fake = self.run_with_gh(
+            [self.unchecked_pr(changed_files=3001)] * 30, {"ci.yml": wf}, [{"filename": "docs/a.md"}],
+        )
+        self.assertEqual(code, 19, out)
+        self.assertIn("more than 3000 files", out)
+        self.assertFalse(any("/files?" in r for r in fake.requests), fake.requests)
+
+        # 1,000 commits -> proven skip; 1,001 commits -> unknown (exit 19).
+        code, out, _, _, _ = self.run_with_gh(
+            [self.unchecked_pr(commit_count=1000)] * 20, {"ci.yml": wf}, [{"filename": "docs/a.md"}],
+        )
+        self.assertEqual(code, 0, out)
+        code, out, _, _, _ = self.run_with_gh(
+            [self.unchecked_pr(commit_count=1001)] * 30, {"ci.yml": wf}, [{"filename": "docs/a.md"}],
+        )
+        self.assertEqual(code, 19, out)
+        self.assertIn("more than 1000 commits", out)
+
+    def test_trigger_result_is_cached_per_head_and_api_errors_retry(self):
+        wf = "on: pull_request\n"
+        code, _, _, _, fake = self.run_with_gh([self.unchecked_pr()] * 30, {"ci.yml": wf}, [{"filename": "a.py"}])
+        self.assertEqual(code, 19)
+        list_calls = [r for r in fake.requests if "contents/.github/workflows?" in r]
+        # Listed once at base and once at head for the single (head, base) pair.
+        self.assertEqual(len(list_calls), 2)
+
+        # Transient API error retries after TRIGGER_RETRY and then proves skip.
+        calls = [0]
+        def flaky_triggers(*_):
+            calls[0] += 1
+            if calls[0] == 1:
+                return ("unknown", "API error", True)
+            return ("none-trigger", 1, False)
+        loop = Loop()
+        code, out, waits = loop.run_main([self.unchecked_pr()] * 30, runs=0, triggers=flaky_triggers)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(calls[0], 2)
+        self.assertGreaterEqual(sum(waits), w.CI_SETTLE + w.TRIGGER_RETRY)
+
+    def test_gitlab_mr_without_pipeline_waits_then_exits_19(self):
+        pr = gl_pr(pipeline="success", pipeline_sha=OLD)
+        self.assertFalse(w.has_checks(pr))
+        loop = Loop()
+        code, out, waits = loop.run_main([pr] * 30, url=GL_URL, workflows=1, runs=0)
+        self.assertEqual(code, 19, out)
+        self.assertIn("GitLab CI rules are not evaluated", out)
+        self.assertGreaterEqual(sum(waits), w.CI_MISSING_LIMIT)
+
+    def test_status_hint_degraded_and_fetch_failure(self):
+        class FakeResp:
+            def __init__(self, payload):
+                self._payload = payload
+            def read(self):
+                return self._payload
+            def __enter__(self):
+                return self
+            def __exit__(self, *_):
+                return False
+
+        degraded = json.dumps({"components": [{"name": "Actions", "status": "major_outage"}]}).encode()
+        operational = json.dumps({"components": [{"name": "Actions", "status": "operational"}]}).encode()
+        orig_urlopen = w.urllib.request.urlopen
+        try:
+            w.urllib.request.urlopen = lambda *_a, **_k: FakeResp(degraded)
+            self.assertEqual(w.github_actions_status(), "GitHub Actions status: major_outage")
+            code, out, _, _, _ = self.run_with_gh(
+                [self.unchecked_pr()] * 30, {"ci.yml": "on: pull_request\n"}, [{"filename": "a.py"}],
+                status_hint=w.github_actions_status,
+            )
+            self.assertEqual(code, 19, out)
+            self.assertIn("(GitHub Actions status: major_outage)", out)
+
+            w.urllib.request.urlopen = lambda *_a, **_k: FakeResp(operational)
+            self.assertIsNone(w.github_actions_status())
+
+            def boom(*_a, **_k):
+                raise OSError("network down")
+            w.urllib.request.urlopen = boom
+            self.assertIsNone(w.github_actions_status())
+            code, out, _, _, _ = self.run_with_gh(
+                [self.unchecked_pr()] * 30, {"ci.yml": "on: pull_request\n"}, [{"filename": "a.py"}],
+                status_hint=w.github_actions_status,
+            )
+            self.assertEqual(code, 19, out)
+            self.assertNotIn("GitHub Actions status:", out)
+        finally:
+            w.urllib.request.urlopen = orig_urlopen
+
+
+    def test_until_review_and_existing_runs_and_no_ci_never_exit_19(self):
+        # --until-review never exits 19 even past CI_MISSING_LIMIT.
+        unapproved = self.unchecked_pr()
+        unapproved["reviews"] = {"totalCount": 0, "nodes": []}
+        moved = copy.deepcopy(unapproved)
+        moved["headRefOid"] = OLD
+        code, _, _, waits, _ = self.run_with_gh(
+            [unapproved] * 20 + [moved], {"ci.yml": "on: pull_request\n"}, [{"filename": "a.py"}],
+            args=["--until-review"],
+        )
+        self.assertEqual(code, 12)
+        self.assertGreaterEqual(sum(waits), w.CI_MISSING_LIMIT)
+
+        # A head with a workflow run (even before checks report) never exits 19.
+        code, out, _, _, _ = self.run_with_gh(
+            [self.unchecked_pr()] * 130, {"ci.yml": "on: pull_request\n"}, [{"filename": "a.py"}],
+            runs=1,
+        )
+        self.assertEqual(code, 13, out)
+
+        # --no-ci still skips the gate from the first read.
+        code, out, _, waits, _ = self.run_with_gh(
+            [self.unchecked_pr()], {"ci.yml": "on: pull_request\n"}, [{"filename": "a.py"}],
+            args=["--no-ci"],
+        )
+        self.assertEqual(code, 0, out)
+        self.assertEqual(waits, [])
+
+    def test_renamed_file_checks_previous_filename(self):
+        wf = "on:\n  pull_request:\n    paths:\n      - 'src/**'\n"
+        code, out, _, _, _ = self.run_with_gh(
+            [self.unchecked_pr()] * 30,
+            {"ci.yml": wf},
+            [{"filename": "docs/moved.txt", "previous_filename": "src/old.py"}],
+        )
+        self.assertEqual(code, 19, out)
+        self.assertIn("ci.yml", out)
+
+    def test_workflow_only_on_base_or_differing_between_head_and_base(self):
+        # Workflow added on base after branch was cut -> not proven none.
+        code, out, _, _, _ = self.run_with_gh(
+            [self.unchecked_pr()] * 30,
+            {"manual.yml": "on: workflow_dispatch\n"},
+            [{"filename": "src/a.py"}],
+            base_workflow_files={"manual.yml": "on: workflow_dispatch\n", "ci.yml": "on: pull_request\n"},
+        )
+        self.assertEqual(code, 19, out)
+        self.assertIn("ci.yml: only on base and may trigger", out)
+
+        # Workflow differs between head and base where one version triggers -> unknown (19).
+        code, out, _, _, _ = self.run_with_gh(
+            [self.unchecked_pr()] * 30,
+            {"ci.yml": "on: workflow_dispatch\n"},
+            [{"filename": "src/a.py"}],
+            base_workflow_files={"ci.yml": "on: pull_request\n"},
+        )
+        self.assertEqual(code, 19, out)
+        self.assertIn("ci.yml: differs between head and base", out)
+
+        # Workflow differs between head and base -> always unknown (19), even if both versions skip
+        # individually, because a clean merge can combine branch/path filter edits from both sides.
+        code, out, _, _, _ = self.run_with_gh(
+            [self.unchecked_pr()] * 30,
+            {"ci.yml": "on:\n  pull_request:\n    branches: [release]\n    paths: ['src/**']\n"},
+            [{"filename": "src/app.py"}],
+            base_workflow_files={"ci.yml": "on:\n  pull_request:\n    branches: [master]\n    paths: ['docs/**']\n"},
+        )
+        self.assertEqual(code, 19, out)
+        self.assertIn("ci.yml: differs between head and base", out)
+
+    def test_empty_changed_files_with_path_filter_is_unknown(self):
+        for wf in (
+            "on:\n  pull_request:\n    paths: ['src/**']\n",
+            "on:\n  pull_request:\n    paths-ignore: ['docs/**']\n",
+        ):
+            with self.subTest(wf=wf):
+                code, out, _, _, _ = self.run_with_gh([self.unchecked_pr()] * 30, {"ci.yml": wf}, [])
+                self.assertEqual(code, 19, out)
+                self.assertIn("no changed files", out)
+
+    def test_zero_workflow_count_still_checks_head_and_base_files(self):
+        # PR adds the repository's first workflow: workflow_count() is 0, must NOT waive on first read.
+        code, out, _, waits, _ = self.run_with_gh(
+            [self.unchecked_pr()] * 30,
+            {"ci.yml": "on: pull_request\n"},
+            [{"filename": ".github/workflows/ci.yml"}],
+            base_workflow_files=None,
+            workflow_count=0,
+            recent_checks=0,
+        )
+        self.assertEqual(code, 19, out)
+        self.assertIn("ci.yml: only on head and may trigger", out)
+        self.assertGreaterEqual(sum(waits), w.CI_MISSING_LIMIT)
+
+        # Absent .github/workflows/ on both head and base with workflow_count=0, recent_checks=0 -> ready on first read.
+        code, out, _, waits, _ = self.run_with_gh(
+            [self.unchecked_pr()],
+            None,
+            [{"filename": "README.md"}],
+            base_workflow_files=None,
+            workflow_count=0,
+            recent_checks=0,
+        )
+        self.assertEqual(code, 0, out)
+        self.assertEqual(waits, [])
+
+    def test_symlink_in_workflows_dir_is_unknown(self):
+        code, out, _, _, _ = self.run_with_gh(
+            [self.unchecked_pr()] * 30,
+            {"manual.yml": "on: workflow_dispatch\n"},
+            [{"filename": "README.md"}],
+            extra_entries=[{"name": "linked.yml", "path": ".github/workflows/linked.yml", "type": "symlink"}],
+        )
+        self.assertEqual(code, 19, out)
+        self.assertIn("symlink", out)
+
+    def test_workflows_listing_at_1000_entry_cap_is_unknown(self):
+        # 998 non-workflow files + 1 skipping workflow = 999 entries (< cap) -> proven skip (0).
+        below_cap = [{"name": f"note-{i}.txt", "path": f".github/workflows/note-{i}.txt", "type": "file"}
+                     for i in range(998)]
+        code, out, _, _, _ = self.run_with_gh(
+            [self.unchecked_pr()] * 20,
+            {"manual.yml": "on: workflow_dispatch\n"},
+            [{"filename": "README.md"}],
+            extra_entries=below_cap,
+        )
+        self.assertEqual(code, 0, out)
+
+        # 999 non-workflow files + 1 skipping workflow = 1,000 entries (at cap) -> unknown (19).
+        at_cap = below_cap + [{"name": "note-998.txt", "path": ".github/workflows/note-998.txt", "type": "file"}]
+        code, out, _, _, _ = self.run_with_gh(
+            [self.unchecked_pr()] * 30,
+            {"manual.yml": "on: workflow_dispatch\n"},
+            [{"filename": "README.md"}],
+            extra_entries=at_cap,
+        )
+        self.assertEqual(code, 19, out)
+        self.assertIn("1000-entry cap", out)
+
+    def test_ref_is_url_encoded_and_cache_keys_by_head_and_base(self):
+        wf = "on:\n  pull_request:\n    branches: ['release/**']\n"
+        # First 7 reads target a branch with special chars (#, &, +) that triggers; wait past CI_SETTLE,
+        # then retarget PR to master (does not trigger) -> resets settle timer for master, re-evaluates and exits 0.
+        special_base = "release/v1#2+a&b"
+        prs = [self.unchecked_pr(base=special_base)] * 7 + [self.unchecked_pr(base="master")] * 7
+        code, out, _, _, fake = self.run_with_gh(prs, {"ci.yml": wf}, [{"filename": "a.py"}])
+        self.assertEqual(code, 0, out)
+        encoded = w.urllib.parse.quote(special_base, safe="")
+        self.assertTrue(any(f"ref={encoded}" in r for r in fake.requests), fake.requests)
+
+    def test_pull_request_activity_types(self):
+        for activity in ("reopened", "ready_for_review", "labeled", "closed"):
+            with self.subTest(activity=activity):
+                wf = f"on:\n  pull_request:\n    types: [{activity}]\n"
+                code, out, _, _, _ = self.run_with_gh([self.unchecked_pr()] * 30, {"ci.yml": wf}, [{"filename": "a.py"}])
+                self.assertEqual(code, 19, out)
+                self.assertIn("cannot be ruled out", out)
+
+        # Non-matching branch filter still proves skip even for `reopened`.
+        wf_other_branch = "on:\n  pull_request:\n    types: [reopened]\n    branches: [release/**]\n"
+        code, out, _, _, _ = self.run_with_gh(
+            [self.unchecked_pr(base="master")] * 20, {"ci.yml": wf_other_branch}, [{"filename": "a.py"}],
+        )
+        self.assertEqual(code, 0, out)
+
+    def test_pull_request_target_reads_default_branch_and_annotates_exit_19(self):
+        # PR targets release/1 (no workflows on head/base), default branch master has pull_request_target.
+        code, out, _, _, fake = self.run_with_gh(
+            [self.unchecked_pr(base="release/1", default_branch="master")] * 30,
+            {},
+            [{"filename": "README.md"}],
+            ref_workflow_files={
+                HEAD: {},
+                "release/1": {},
+                "master": {"triage.yml": "on: pull_request_target\n"},
+            },
+        )
+        self.assertEqual(code, 19, out)
+        self.assertIn("triage.yml (pull_request_target: runs attach to the default-branch SHA, not head_sha)", out)
+        self.assertTrue(any("contents/.github/workflows?ref=master" in r for r in fake.requests), fake.requests)
+
+        # Opposite direction: release/1 and PR head both have a target-only workflow, but default branch master
+        # does not -> pull_request_target runs only from the default branch, so proven skip (exit 0).
+        code, out, _, _, _ = self.run_with_gh(
+            [self.unchecked_pr(base="release/1", default_branch="master")] * 20,
+            {"triage.yml": "on: pull_request_target\n"},
+            [{"filename": "README.md"}],
+            ref_workflow_files={
+                HEAD: {"triage.yml": "on: pull_request_target\n"},
+                "release/1": {"triage.yml": "on: pull_request_target\n"},
+                "master": {},
+            },
+        )
+        self.assertEqual(code, 0, out)
+
+        # Default branch master has pull_request only (not pull_request_target) -> proven skip on release/1.
+        code, out, _, _, _ = self.run_with_gh(
+            [self.unchecked_pr(base="release/1", default_branch="master")] * 20,
+            {},
+            [{"filename": "README.md"}],
+            ref_workflow_files={
+                HEAD: {},
+                "release/1": {},
+                "master": {"ci.yml": "on: pull_request\n"},
+            },
+        )
+        self.assertEqual(code, 0, out)
+
+        # Same-repo PR changes pull_request_target to workflow_dispatch on head -> default branch (master) still
+        # triggers pull_request_target -> exit 19.
+        code, out, _, _, _ = self.run_with_gh(
+            [self.unchecked_pr(base="master", default_branch="master")] * 30,
+            {"triage.yml": "on: workflow_dispatch\n"},
+            [{"filename": ".github/workflows/triage.yml"}],
+            base_workflow_files={"triage.yml": "on: pull_request_target\n"},
+        )
+        self.assertEqual(code, 19, out)
+        self.assertIn("triage.yml (pull_request_target: runs attach to the default-branch SHA, not head_sha)", out)
+
+    def test_merge_recheck_revalidates_proof_on_retarget_and_base_move(self):
+        wf = "on:\n  pull_request:\n    branches: [main]\n"
+        # First 7 reads target develop (proves none-trigger right after CI_SETTLE);
+        # the --merge recheck read sees the PR retargeted to main -> must NOT reuse cached exemption!
+        merged = MergeFake()
+        prs = [self.unchecked_pr(base="develop", base_oid="1" * 40)] * 7 + [
+            self.unchecked_pr(base="main", base_oid="2" * 40),
+        ]
+        code, out, _, _, _ = self.run_with_gh(
+            prs, {"ci.yml": wf}, [{"filename": "a.py"}], args=["--merge"], merge_fake=merged,
+        )
+        self.assertEqual(code, 17, out)
+        self.assertIn("merge refused:", out)
+        self.assertEqual(merged.merge_calls, [])
+
+        # Same base branch, but baseRefOid advances on the --merge recheck to a commit that adds a triggering workflow.
+        merged2 = MergeFake()
+        old_base, new_base = "1" * 40, "2" * 40
+        prs2 = [self.unchecked_pr(base="master", base_oid=old_base)] * 7 + [
+            self.unchecked_pr(base="master", base_oid=new_base),
+        ]
+        code, out, _, _, _ = self.run_with_gh(
+            prs2,
+            {"manual.yml": "on: workflow_dispatch\n"},
+            [{"filename": "a.py"}],
+            ref_workflow_files={
+                HEAD: {"manual.yml": "on: workflow_dispatch\n"},
+                old_base: {"manual.yml": "on: workflow_dispatch\n"},
+                new_base: {"manual.yml": "on: workflow_dispatch\n", "ci.yml": "on: pull_request\n"},
+            },
+            args=["--merge"],
+            merge_fake=merged2,
+        )
+        self.assertEqual(code, 17, out)
+        self.assertIn("merge refused:", out)
+        self.assertEqual(merged2.merge_calls, [])
+
+        # Zero Actions workflows: base advances on --merge recheck to a commit carrying an external status ->
+        # recent_checks probe is refreshed for the new baseRefOid and refuses the merge (exit 17).
+        merged3 = MergeFake()
+        recent_answers = iter([0, 1])
+        prs3 = [
+            self.unchecked_pr(base="master", base_oid=old_base),
+            self.unchecked_pr(base="master", base_oid=new_base),
+        ]
+        code, out, _, _, _ = self.run_with_gh(
+            prs3,
+            None,
+            [{"filename": "README.md"}],
+            base_workflow_files=None,
+            workflow_count=0,
+            recent_checks=lambda: next(recent_answers),
+            args=["--merge"],
+            merge_fake=merged3,
+        )
+        self.assertEqual(code, 17, out)
+        self.assertIn("merge refused:", out)
+        self.assertEqual(merged3.merge_calls, [])
+
+    def test_path_only_exemption_under_merge(self):
+        path_wf = {"ci.yml": "on:\n  pull_request:\n    paths: ['src/**']\n"}
+        branch_wf = {"ci.yml": "on:\n  pull_request:\n    branches: ['release/**']\n"}
+        merged_pr = ready_pr(state="MERGED", mergeCommit={"oid": "9" * 40})
+
+        # 1. Path-only proof + --merge -> exits 19 straight away at CI_SETTLE, never merges.
+        mf = MergeFake()
+        code, out, _, waits, _ = self.run_with_gh(
+            [self.unchecked_pr()] * 30,
+            path_wf, [{"filename": "docs/guide.md"}],
+            args=["--merge"], merge_fake=mf,
+        )
+        self.assertEqual(code, 19, out)
+        self.assertIn(
+            "no workflow run, and the head is exempt only by path filters, which cannot rule out a late fallback run; re-arm the same waiter to wait for a run or get the owner's explicit waiver (--no-ci) for this head",
+            out,
+        )
+        self.assertNotIn("check by hand", out)
+        self.assertGreaterEqual(sum(waits), w.CI_SETTLE)
+        self.assertLess(sum(waits), w.CI_MISSING_LIMIT)
+        self.assertEqual(mf.merge_calls, [])
+
+        # 2. Path-only proof + --merge --no-ci -> merges immediately (exit 10).
+        mf = MergeFake()
+        code, out, _, waits, _ = self.run_with_gh(
+            [self.unchecked_pr(), self.unchecked_pr(), merged_pr],
+            path_wf, [{"filename": "docs/guide.md"}],
+            args=["--merge", "--no-ci"], merge_fake=mf,
+        )
+        self.assertEqual(code, 10, out)
+        self.assertEqual(len(mf.merge_calls), 1)
+        self.assertEqual(waits, [])
+
+        # 3. Path-only plain wait (no --merge) -> exits 0 after CI_SETTLE, naming path-only.
+        code, out, _, waits, _ = self.run_with_gh(
+            [self.unchecked_pr()] * 20,
+            path_wf, [{"filename": "docs/guide.md"}],
+        )
+        self.assertEqual(code, 0, out)
+        self.assertIn("path-only", out)
+        self.assertGreaterEqual(sum(waits), w.CI_SETTLE)
+        self.assertLess(sum(waits), w.CI_MISSING_LIMIT)
+
+        # 4. Branch-exclusion proof + --merge -> merges (exit 10).
+        mf = MergeFake()
+        code, out, _, _, _ = self.run_with_gh(
+            [self.unchecked_pr(base="master")] * 7 + [self.unchecked_pr(base="master"), merged_pr],
+            branch_wf, [{"filename": "src/app.py"}],
+            args=["--merge"], merge_fake=mf,
+        )
+        self.assertEqual(code, 10, out)
+        self.assertEqual(len(mf.merge_calls), 1)
+
+        # 5. --merge recheck: initial proof is non-path (workflow_dispatch), then defaultBranchOid
+        # advances on the recheck to a pull_request_target workflow with path filters (none-trigger-path) ->
+        # recheck refuses the merge (exit 17) and never merges.
+        mf = MergeFake()
+        old_base, old_default, new_default = "1" * 40, "2" * 40, "3" * 40
+        manual_wf = {"ci.yml": "on: workflow_dispatch\n"}
+        target_path_wf = {"ci.yml": "on:\n  pull_request_target:\n    paths: ['src/**']\n"}
+        prs_recheck = [
+            self.unchecked_pr(base="release/1", base_oid=old_base, default_branch="master", default_oid=old_default),
+        ] * 7 + [
+            self.unchecked_pr(base="release/1", base_oid=old_base, default_branch="master", default_oid=new_default),
+        ]
+        code, out, _, _, _ = self.run_with_gh(
+            prs_recheck,
+            manual_wf,
+            [{"filename": "docs/guide.md"}],
+            ref_workflow_files={
+                HEAD: manual_wf,
+                old_base: manual_wf,
+                old_default: manual_wf,
+                new_default: target_path_wf,
+            },
+            args=["--merge"],
+            merge_fake=mf,
+        )
+        self.assertEqual(code, 17, out)
+        self.assertIn("merge refused:", out)
+        self.assertIn("match no path filter", out)
+        self.assertEqual(mf.merge_calls, [])
+
+    def test_merge_no_ci_waives_missing_ci_not_present_runs_or_checks(self):
+        merged = ready_pr(state="MERGED", mergeCommit={"oid": "9" * 40})
+        unchecked = self.unchecked_pr()
+        pending_check_pr = self.unchecked_pr()
+        pending_check_pr["commits"]["nodes"][0]["commit"]["statusCheckRollup"] = {
+            "contexts": {"nodes": [check("ci", status="IN_PROGRESS", conclusion=None)]},
+        }
+        failed_check_pr = self.unchecked_pr()
+        failed_check_pr["commits"]["nodes"][0]["commit"]["statusCheckRollup"] = {
+            "contexts": {"nodes": [check("ci", conclusion="FAILURE")]},
+        }
+
+        # 1. Pending run on initial read + --merge --no-ci -> waits (never merges while active),
+        #    then merges once the run finishes.
+        mf = MergeFake()
+        code, out, _, waits, _ = self.run_with_gh(
+            [unchecked, unchecked, unchecked, merged],
+            {}, [],
+            args=["--merge", "--no-ci"],
+            head_runs=[(["CI"], [], None), ([], [], None), ([], [], None)],
+            merge_fake=mf,
+        )
+        self.assertEqual(code, 10, out)
+        self.assertEqual(len(mf.merge_calls), 1)
+        self.assertEqual(len(waits), 1)
+
+        # 2. Pending run appears on the --merge recheck + --merge --no-ci -> refused (exit 17), no merge.
+        mf = MergeFake()
+        code, out, _, _, _ = self.run_with_gh(
+            [unchecked, unchecked],
+            {}, [],
+            args=["--merge", "--no-ci"],
+            head_runs=[([], [], None), (["CI"], [], None)],
+            merge_fake=mf,
+        )
+        self.assertEqual(code, 17, out)
+        self.assertIn("workflow runs still active: CI", out)
+        self.assertEqual(mf.merge_calls, [])
+
+        # 3. Failed run + --merge --no-ci -> exits 16 (ci failed), no merge.
+        mf = MergeFake()
+        code, out, _, _, _ = self.run_with_gh(
+            [unchecked],
+            {}, [],
+            args=["--merge", "--no-ci"],
+            head_runs=[([], ["CI=failure"], None)],
+            merge_fake=mf,
+        )
+        self.assertEqual(code, 16, out)
+        self.assertIn("ci failed:", out)
+        self.assertEqual(mf.merge_calls, [])
+
+        # 4. Pending check appears on --merge recheck + --merge --no-ci -> refused (exit 17), no merge.
+        mf = MergeFake()
+        code, out, _, _, _ = self.run_with_gh(
+            [unchecked, pending_check_pr],
+            {}, [],
+            args=["--merge", "--no-ci"],
+            head_runs=[([], [], None)],
+            merge_fake=mf,
+        )
+        self.assertEqual(code, 17, out)
+        self.assertIn("checks not green: ci=IN_PROGRESS", out)
+        self.assertEqual(mf.merge_calls, [])
+
+        # 5. Failed check on initial read + --merge --no-ci -> exits 16 (ci failed), no merge.
+        mf = MergeFake()
+        code, out, _, _, _ = self.run_with_gh(
+            [failed_check_pr],
+            {}, [],
+            args=["--merge", "--no-ci"],
+            head_runs=[([], [], None)],
+            merge_fake=mf,
+        )
+        self.assertEqual(code, 16, out)
+        self.assertIn("ci failed:", out)
+        self.assertEqual(mf.merge_calls, [])
+
+        # 6. No run and no check + --merge --no-ci -> merges immediately (exit 10).
+        mf = MergeFake()
+        code, out, _, waits, _ = self.run_with_gh(
+            [unchecked, unchecked, merged],
+            {}, [],
+            args=["--merge", "--no-ci"],
+            head_runs=[([], [], None), ([], [], None)],
+            merge_fake=mf,
+        )
+        self.assertEqual(code, 10, out)
+        self.assertEqual(len(mf.merge_calls), 1)
+        self.assertEqual(waits, [])
+
+    def test_merge_recheck_drops_cached_exemption_when_external_status_appears(self):
+        branch_wf = {"ci.yml": "on:\n  pull_request:\n    branches: ['release/**']\n"}
+        merged = ready_pr(state="MERGED", mergeCommit={"oid": "9" * 40})
+        unchecked = self.unchecked_pr(base="master")
+
+        def with_status(state):
+            pr = self.unchecked_pr(base="master")
+            pr["commits"]["nodes"][0]["commit"]["statusCheckRollup"] = {
+                "contexts": {"nodes": [{"__typename": "StatusContext", "context": "ext-ci", "state": state, "createdAt": "2026-10-15T10:11:00Z"}]},
+            }
+            return pr
+
+        failed_status = with_status("FAILURE")
+        pending_status = with_status("PENDING")
+
+        # 1. Automatic branch exemption + failed external status on merge recheck (0 Actions runs) -> exit 17, 0 merges.
+        mf = MergeFake()
+        code, out, _, _, _ = self.run_with_gh(
+            [unchecked] * 7 + [failed_status],
+            branch_wf, [{"filename": "src/app.py"}],
+            args=["--merge"],
+            head_runs=[([], [], None), ([], [], None)],
+            merge_fake=mf,
+        )
+        self.assertEqual(code, 17, out)
+        self.assertIn("checks not green: ext-ci=FAILURE", out)
+        self.assertEqual(mf.merge_calls, [])
+
+        # 2. Automatic branch exemption + pending external status on merge recheck (0 Actions runs) -> exit 17, 0 merges.
+        mf = MergeFake()
+        code, out, _, _, _ = self.run_with_gh(
+            [unchecked] * 7 + [pending_status],
+            branch_wf, [{"filename": "src/app.py"}],
+            args=["--merge"],
+            head_runs=[([], [], None), ([], [], None)],
+            merge_fake=mf,
+        )
+        self.assertEqual(code, 17, out)
+        self.assertIn("checks not green: ext-ci=PENDING", out)
+        self.assertEqual(mf.merge_calls, [])
+
+        # 3. --no-ci + failed external status on merge recheck (0 Actions runs) -> exit 17, 0 merges.
+        mf = MergeFake()
+        code, out, _, _, _ = self.run_with_gh(
+            [unchecked, failed_status],
+            branch_wf, [{"filename": "src/app.py"}],
+            args=["--merge", "--no-ci"],
+            head_runs=[([], [], None), ([], [], None)],
+            merge_fake=mf,
+        )
+        self.assertEqual(code, 17, out)
+        self.assertIn("checks not green: ext-ci=FAILURE", out)
+        self.assertEqual(mf.merge_calls, [])
+
+        # 4. --no-ci + pending external status on merge recheck (0 Actions runs) -> exit 17, 0 merges.
+        mf = MergeFake()
+        code, out, _, _, _ = self.run_with_gh(
+            [unchecked, pending_status],
+            branch_wf, [{"filename": "src/app.py"}],
+            args=["--merge", "--no-ci"],
+            head_runs=[([], [], None), ([], [], None)],
+            merge_fake=mf,
+        )
+        self.assertEqual(code, 17, out)
+        self.assertIn("checks not green: ext-ci=PENDING", out)
+        self.assertEqual(mf.merge_calls, [])
+
+        # 5. Automatic branch exemption + no check appears on merge recheck (0 Actions runs) -> merges (exit 10).
+        mf = MergeFake()
+        code, out, _, _, _ = self.run_with_gh(
+            [unchecked] * 7 + [unchecked, merged],
+            branch_wf, [{"filename": "src/app.py"}],
+            args=["--merge"],
+            head_runs=[([], [], None), ([], [], None)],
+            merge_fake=mf,
+        )
+        self.assertEqual(code, 10, out)
+        self.assertEqual(len(mf.merge_calls), 1)
+
+    def test_merge_recheck_enforces_run_settle_when_green_check_appears(self):
+        branch_wf = {"ci.yml": "on:\n  pull_request:\n    branches: ['release/**']\n"}
+        unchecked = self.unchecked_pr(base="master")
+        green = ready_pr(baseRefName="master")
+        merged = ready_pr(state="MERGED", mergeCommit={"oid": "9" * 40})
+
+        # After 7 reads of backoff [60, 60, 120, 120, 120, 120] = 600s (10 min), clock is 10:10:00Z.
+        # 1. Newly visible green check + completed run younger than RUN_SETTLE (30 s old) -> exit 17, 0 merges.
+        mf = MergeFake()
+        young_oldest = w.ts("2026-10-15T10:09:30Z")
+        code, out, _, _, _ = self.run_with_gh(
+            [unchecked] * 7 + [green],
+            branch_wf, [{"filename": "src/app.py"}],
+            args=["--merge"],
+            head_runs=[([], [], None), ([], [], young_oldest)],
+            merge_fake=mf,
+        )
+        self.assertEqual(code, 17, out)
+        self.assertIn("under 2 min old", out)
+        self.assertEqual(mf.merge_calls, [])
+
+        # 2. Same newly visible green check + completed run older than RUN_SETTLE (5 min old) -> merges (exit 10).
+        mf = MergeFake()
+        old_oldest = w.ts("2026-10-15T10:05:00Z")
+        code, out, _, _, _ = self.run_with_gh(
+            [unchecked] * 7 + [green, merged],
+            branch_wf, [{"filename": "src/app.py"}],
+            args=["--merge"],
+            head_runs=[([], [], None), ([], [], old_oldest)],
+            merge_fake=mf,
+        )
+        self.assertEqual(code, 10, out)
+        self.assertEqual(len(mf.merge_calls), 1)
 
 
 if __name__ == "__main__":
