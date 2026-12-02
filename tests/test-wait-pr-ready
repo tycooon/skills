@@ -483,7 +483,8 @@ class MergeFake:
 
 class Loop(unittest.TestCase):
     def run_main(self, reads, args=(), clock_step=0, workflows=1, runs=1, head=(), recent_checks=1, url=URL,
-                 start="2026-10-15T10:00:00Z", stderr=None, gh=None, triggers=None, status_hint=None):
+                 start="2026-10-15T10:00:00Z", stderr=None, gh=None, triggers=None, status_hint=None,
+                 has_workflow_files=None):
         """Feeds main() one PR per read; each sleep advances the fake clock by its wait plus clock_step.
         workflows and runs are what the Actions API reports for the repository and the head,
         recent_checks how many recent heads carry checks;
@@ -506,7 +507,7 @@ class Loop(unittest.TestCase):
         head = iter(head)
         originals = (w.read_pr, w.workflow_count, w.recent_checks, w.workflow_runs, w.head_runs,
                      w.gl_read_mr, w.gl_workflow_count, w.gl_recent_checks, w.gl_workflow_runs,
-                     w.gh, w.gh_workflow_triggers, w.github_actions_status)
+                     w.gh, w.gh_workflow_triggers, w.gh_has_workflow_files, w.github_actions_status)
         w.read_pr = read_pr
         w.gl_read_mr = read_pr
         w.workflow_count = lambda *_: workflows
@@ -518,6 +519,10 @@ class Loop(unittest.TestCase):
         w.head_runs = lambda *_: next(head, ([], [], w.ts("2026-10-15T09:00:00Z")))
         if triggers is not None:
             w.gh_workflow_triggers = triggers if callable(triggers) else (lambda *_: triggers)
+        if has_workflow_files is not None:
+            w.gh_has_workflow_files = has_workflow_files if callable(has_workflow_files) else (lambda *_: has_workflow_files)
+        elif workflows == 0:
+            w.gh_has_workflow_files = lambda *_: (False, None, False)
         w.github_actions_status = (status_hint if callable(status_hint) else (lambda: status_hint))
         if gh is not None:
             w.gh = gh
@@ -528,7 +533,7 @@ class Loop(unittest.TestCase):
         finally:
             (w.read_pr, w.workflow_count, w.recent_checks, w.workflow_runs, w.head_runs,
              w.gl_read_mr, w.gl_workflow_count, w.gl_recent_checks, w.gl_workflow_runs,
-             w.gh, w.gh_workflow_triggers, w.github_actions_status) = originals
+             w.gh, w.gh_workflow_triggers, w.gh_has_workflow_files, w.github_actions_status) = originals
         return code, out.getvalue(), waits
 
     def test_an_owed_thread_on_the_first_read_wakes_both_modes(self):
@@ -739,11 +744,11 @@ class Loop(unittest.TestCase):
         finally:
             w.gh = original
 
-    def test_a_repository_without_workflows_needs_no_checks_once_none_came(self):
-        code, out, waits = self.run_main([self.unchecked()] * 20, workflows=0, runs=0, recent_checks=1)
-        self.assertEqual(code, 0)
-        self.assertIn("no check came in", out)
-        self.assertGreaterEqual(sum(waits), w.CI_SETTLE)
+    def test_a_repository_without_workflows_but_external_checks_exits_19_when_none_come(self):
+        code, out, waits = self.run_main([self.unchecked()] * 30, workflows=0, runs=0, recent_checks=1)
+        self.assertEqual(code, 19, out)
+        self.assertIn("external checks exist on master or recent heads", out)
+        self.assertGreaterEqual(sum(waits), w.CI_MISSING_LIMIT)
 
     def test_an_external_check_that_arrives_late_is_waited_for(self):
         pending = self.unchecked()
@@ -1804,16 +1809,28 @@ def run_row(name, status="completed", conclusion="success", number=1, workflow=1
     return "\t".join([str(workflow), str(number), name, status, conclusion, created, updated])
 
 
+_SAME_AS_HEAD = object()
+
+
 class FakeGh:
     """Stands in for w.gh: answers GraphQL reads in turn, and Actions and status reads per poll.
-    runs and statuses hold one list of printed rows per poll (the last repeats)."""
+    runs and statuses hold one list of printed rows per poll (the last repeats).
+    workflow_files may be {name: content} (same for all refs) or per-ref via base_workflow_files."""
 
-    def __init__(self, graphql, runs=(), statuses=(), workflows=1, workflow_files=None, pr_files=None, workflow_states=None):
+    def __init__(self, graphql, runs=(), statuses=(), workflows=1, workflow_files=None,
+                 base_workflow_files=_SAME_AS_HEAD, pr_files=None, workflow_states=None, extra_entries=()):
         self.graphql, self.runs, self.statuses, self.workflows = list(graphql), list(runs), list(statuses), workflows
         self.workflow_files = workflow_files
+        self.base_workflow_files = base_workflow_files
         self.pr_files = pr_files
         self.workflow_states = workflow_states
+        self.extra_entries = list(extra_entries)
         self.polls, self.queries, self.requests = 0, [], []
+
+    def _files_for_ref(self, ref):
+        if self.base_workflow_files is not _SAME_AS_HEAD and ref != HEAD:
+            return self.base_workflow_files
+        return self.workflow_files
 
     def __call__(self, args, stdin=None):
         path = next((a for a in args[1:] if not a.startswith("-") and a != "Accept: application/vnd.github.raw"), args[1])
@@ -1836,16 +1853,20 @@ class FakeGh:
             chunk = self.pr_files[start : start + 100]
             return subprocess.CompletedProcess([], 0, json.dumps(chunk), "")
         if "/contents/.github/workflows?" in path:
-            if self.workflow_files is None:
-                return subprocess.CompletedProcess([], 1, "", "contents unavailable")
+            ref = w.urllib.parse.unquote(path.split("ref=", 1)[1])
+            files = self._files_for_ref(ref)
+            if files is None:
+                return subprocess.CompletedProcess([], 1, "", "HTTP 404: Not Found")
             entries = [{"name": name, "path": f".github/workflows/{name}", "type": "file"}
-                       for name in self.workflow_files]
+                       for name in files] + self.extra_entries
             return subprocess.CompletedProcess([], 0, json.dumps(entries), "")
         if "/contents/.github/workflows/" in path:
-            name = path.split("/contents/.github/workflows/")[1].split("?")[0]
-            if self.workflow_files is None or name not in self.workflow_files:
-                return subprocess.CompletedProcess([], 1, "", "not found")
-            return subprocess.CompletedProcess([], 0, self.workflow_files[name], "")
+            name = w.urllib.parse.unquote(path.split("/contents/.github/workflows/")[1].split("?")[0])
+            ref = w.urllib.parse.unquote(path.split("ref=", 1)[1])
+            files = self._files_for_ref(ref)
+            if files is None or name not in files:
+                return subprocess.CompletedProcess([], 1, "", "HTTP 404: Not Found")
+            return subprocess.CompletedProcess([], 0, files[name], "")
         if "/actions/workflows" in path:
             if "per_page=" in path and self.workflow_states is not None:
                 body = {"workflows": [{"path": f".github/workflows/{k}", "state": v}
@@ -2088,6 +2109,22 @@ class WorkflowTriggerReader(unittest.TestCase):
             "on: { push: { branches: [main] } }\n",
             "on: push\non: pull_request\n",
             "on:\n  pull_request:\n    <<: *defaults\n",
+            "on: []\n",
+            "on:\n  pull_request:\n    types: null\n",
+            "on:\n  pull_request:\n    types: ~\n",
+            "on:\n  pull_request:\n    types: []\n",
+            "on:\n  pull_request:\n    types:\n",
+            "on:\n  pull_request:\n    types: ''\n",
+            "on:\n  pull_request:\n    branches: []\n",
+            "on:\n  pull_request:\n    branches: null\n",
+            "on:\n  pull_request:\n    branches-ignore: []\n",
+            "on:\n  pull_request:\n    paths: []\n",
+            "on:\n  pull_request:\n    paths: ~\n",
+            "on:\n  pull_request:\n    paths-ignore: []\n",
+            "on: Pull_Request\n",
+            "on: [PUSH]\n",
+            "on:\n  custom_unknown_event:\n",
+            "on: create\n",
         ]
         for snippet in cases:
             with self.subTest(snippet=snippet):
@@ -2128,6 +2165,7 @@ class FilterPatternMatcher(unittest.TestCase):
             ("releases/**-alpha", "releases/v1/2-alpha", True),
             (r"a\*b", "a*b", True),
             (r"a\*b", "axb", False),
+            ("**", "a\nb", True),
         ]
         for pattern, value, expected in cases:
             with self.subTest(pattern=pattern, value=value):
@@ -2137,8 +2175,10 @@ class FilterPatternMatcher(unittest.TestCase):
         self.assertFalse(w.admits_value(["**", "!docs/**"], "docs/readme.md"))
         self.assertTrue(w.admits_value(["**", "!docs/**"], "src/app.py"))
         self.assertTrue(w.admits_value(["!docs/**", "**"], "docs/readme.md"))
-        self.assertTrue(w.admits_value(["docs/**", "!docs/keep.md"], "docs/keep.md", ignore=True))
-        self.assertFalse(w.admits_value(["docs/**", "!docs/keep.md"], "docs/skip.md", ignore=True))
+        with self.assertRaises(w.PatternError):
+            w.admits_value(["docs/**", "!docs/keep.md"], "docs/keep.md", ignore=True)
+        with self.assertRaises(w.PatternError):
+            w.admits_value(["!main"], "main", ignore=True)
 
     def test_unsupported_pattern_constructs_raise(self):
         for pat in ("?foo", "+foo", "a**?b", "a***b", "[!a-z]", "[^a-z]", "[]", "[a-Z]", "{a,b}", "a\\"):
@@ -2157,8 +2197,10 @@ class WorkflowTriggerProof(unittest.TestCase):
         )
 
     def run_with_gh(self, prs, workflow_files, pr_files, *, args=(), runs=0, status_hint=None,
-                    workflow_states=None, merge_fake=None):
-        fake = FakeGh([], workflow_files=workflow_files, pr_files=pr_files, workflow_states=workflow_states)
+                    workflow_states=None, merge_fake=None, base_workflow_files=_SAME_AS_HEAD,
+                    extra_entries=(), workflow_count=None, recent_checks=0):
+        fake = FakeGh([], workflow_files=workflow_files, base_workflow_files=base_workflow_files,
+                      pr_files=pr_files, workflow_states=workflow_states, extra_entries=extra_entries)
         reads = iter(prs)
         clock = [w.ts("2026-10-15T10:00:00Z")]
         waits = []
@@ -2177,9 +2219,13 @@ class WorkflowTriggerProof(unittest.TestCase):
                 return merge_fake(cmd, stdin)
             return fake(cmd, stdin)
 
-        originals = (w.read_pr, w.workflow_count, w.workflow_runs, w.head_runs, w.gh, w.github_actions_status)
+        originals = (w.read_pr, w.workflow_count, w.recent_checks, w.workflow_runs, w.head_runs, w.gh, w.github_actions_status)
         w.read_pr = read_pr
-        w.workflow_count = lambda *_: len(workflow_files) if workflow_files is not None else 1
+        if workflow_count is not None:
+            w.workflow_count = lambda *_: workflow_count
+        else:
+            w.workflow_count = lambda *_: len(workflow_files) if workflow_files is not None else 1
+        w.recent_checks = lambda *_: recent_checks
         w.workflow_runs = lambda *_: runs() if callable(runs) else runs
         w.head_runs = lambda *_: ([], [], w.ts("2026-10-15T09:00:00Z"))
         w.gh = gh_dispatch
@@ -2188,7 +2234,7 @@ class WorkflowTriggerProof(unittest.TestCase):
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(stderr):
                 code = w.main([URL, *args], now=lambda: clock[0], sleep=sleep)
         finally:
-            w.read_pr, w.workflow_count, w.workflow_runs, w.head_runs, w.gh, w.github_actions_status = originals
+            w.read_pr, w.workflow_count, w.recent_checks, w.workflow_runs, w.head_runs, w.gh, w.github_actions_status = originals
         return code, out.getvalue(), stderr.getvalue(), waits, fake
 
     def test_unfiltered_pull_request_waits_then_exits_19_and_never_merges(self):
@@ -2315,18 +2361,24 @@ class WorkflowTriggerProof(unittest.TestCase):
         )
         self.assertEqual(code, 0)
 
+        # Push with path filters on an admitted branch is always unknown, even on a docs-only PR.
         push_paths = "on:\n  push:\n    paths: ['src/**']\n"
-        # Diff matches none -> proven skip.
-        code, _, _, _, _ = self.run_with_gh(
-            [self.unchecked_pr()] * 20, {"ci.yml": push_paths}, [{"filename": "README.md"}],
-        )
-        self.assertEqual(code, 0)
-        # Diff matches -> unknown (push's own diff is not cheaply known).
+        for changed in ([{"filename": "README.md"}], [{"filename": "src/a.py"}]):
+            with self.subTest(changed=changed):
+                code, out, _, _, _ = self.run_with_gh(
+                    [self.unchecked_pr()] * 30, {"ci.yml": push_paths}, changed,
+                )
+                self.assertEqual(code, 19, out)
+                self.assertIn("push trigger has path filters", out)
+
+        # Push with path filters whose branch filter excludes the head branch still proves skip.
+        push_other_branch = "on:\n  push:\n    branches: [master]\n    paths: ['src/**']\n"
         code, out, _, _, _ = self.run_with_gh(
-            [self.unchecked_pr()] * 30, {"ci.yml": push_paths}, [{"filename": "src/a.py"}],
+            [self.unchecked_pr(head_branch="feature/x")] * 20,
+            {"ci.yml": push_other_branch},
+            [{"filename": "src/a.py"}],
         )
-        self.assertEqual(code, 19, out)
-        self.assertIn("push trigger has path filters matching the PR diff", out)
+        self.assertEqual(code, 0, out)
 
     def test_fork_pr_reads_base_ref_and_ignores_push(self):
         wf = "on:\n  push:\n"
@@ -2359,7 +2411,8 @@ class WorkflowTriggerProof(unittest.TestCase):
         code, _, _, _, fake = self.run_with_gh([self.unchecked_pr()] * 30, {"ci.yml": wf}, [{"filename": "a.py"}])
         self.assertEqual(code, 19)
         list_calls = [r for r in fake.requests if "contents/.github/workflows?" in r]
-        self.assertEqual(len(list_calls), 1)
+        # Listed once at base and once at head for the single (head, base) pair.
+        self.assertEqual(len(list_calls), 2)
 
         # Transient API error retries after TRIGGER_RETRY and then proves skip.
         calls = [0]
@@ -2461,6 +2514,93 @@ class WorkflowTriggerProof(unittest.TestCase):
         )
         self.assertEqual(code, 19, out)
         self.assertIn("ci.yml", out)
+
+    def test_workflow_only_on_base_or_differing_between_head_and_base(self):
+        # Workflow added on base after branch was cut -> not proven none.
+        code, out, _, _, _ = self.run_with_gh(
+            [self.unchecked_pr()] * 30,
+            {"manual.yml": "on: workflow_dispatch\n"},
+            [{"filename": "src/a.py"}],
+            base_workflow_files={"manual.yml": "on: workflow_dispatch\n", "ci.yml": "on: pull_request\n"},
+        )
+        self.assertEqual(code, 19, out)
+        self.assertIn("ci.yml: only on base and may trigger", out)
+
+        # Workflow differs between head and base where one version triggers -> unknown (19).
+        code, out, _, _, _ = self.run_with_gh(
+            [self.unchecked_pr()] * 30,
+            {"ci.yml": "on: workflow_dispatch\n"},
+            [{"filename": "src/a.py"}],
+            base_workflow_files={"ci.yml": "on: pull_request\n"},
+        )
+        self.assertEqual(code, 19, out)
+        self.assertIn("ci.yml: differs between head and base", out)
+
+        # Workflow differs between head and base where both versions skip -> proven none (0).
+        code, out, _, _, _ = self.run_with_gh(
+            [self.unchecked_pr()] * 20,
+            {"ci.yml": "on: workflow_dispatch\n"},
+            [{"filename": "src/a.py"}],
+            base_workflow_files={"ci.yml": "on: schedule\n"},
+        )
+        self.assertEqual(code, 0, out)
+
+    def test_empty_changed_files_with_path_filter_is_unknown(self):
+        for wf in (
+            "on:\n  pull_request:\n    paths: ['src/**']\n",
+            "on:\n  pull_request:\n    paths-ignore: ['docs/**']\n",
+        ):
+            with self.subTest(wf=wf):
+                code, out, _, _, _ = self.run_with_gh([self.unchecked_pr()] * 30, {"ci.yml": wf}, [])
+                self.assertEqual(code, 19, out)
+                self.assertIn("no changed files", out)
+
+    def test_zero_workflow_count_still_checks_head_and_base_files(self):
+        # PR adds the repository's first workflow: workflow_count() is 0, must NOT waive on first read.
+        code, out, _, waits, _ = self.run_with_gh(
+            [self.unchecked_pr()] * 30,
+            {"ci.yml": "on: pull_request\n"},
+            [{"filename": ".github/workflows/ci.yml"}],
+            base_workflow_files=None,
+            workflow_count=0,
+            recent_checks=0,
+        )
+        self.assertEqual(code, 19, out)
+        self.assertIn("ci.yml: only on head and may trigger", out)
+        self.assertGreaterEqual(sum(waits), w.CI_MISSING_LIMIT)
+
+        # Absent .github/workflows/ on both head and base with workflow_count=0, recent_checks=0 -> ready on first read.
+        code, out, _, waits, _ = self.run_with_gh(
+            [self.unchecked_pr()],
+            None,
+            [{"filename": "README.md"}],
+            base_workflow_files=None,
+            workflow_count=0,
+            recent_checks=0,
+        )
+        self.assertEqual(code, 0, out)
+        self.assertEqual(waits, [])
+
+    def test_symlink_in_workflows_dir_is_unknown(self):
+        code, out, _, _, _ = self.run_with_gh(
+            [self.unchecked_pr()] * 30,
+            {"manual.yml": "on: workflow_dispatch\n"},
+            [{"filename": "README.md"}],
+            extra_entries=[{"name": "linked.yml", "path": ".github/workflows/linked.yml", "type": "symlink"}],
+        )
+        self.assertEqual(code, 19, out)
+        self.assertIn("symlink", out)
+
+    def test_ref_is_url_encoded_and_cache_keys_by_head_and_base(self):
+        wf = "on:\n  pull_request:\n    branches: ['release/**']\n"
+        # First 8 reads target a branch with special chars (#, &, +) that triggers; wait past CI_SETTLE,
+        # then retarget PR to master (does not trigger) -> re-evaluates and exits 0!
+        special_base = "release/v1#2+a&b"
+        prs = [self.unchecked_pr(base=special_base)] * 7 + [self.unchecked_pr(base="master")] * 5
+        code, out, _, _, fake = self.run_with_gh(prs, {"ci.yml": wf}, [{"filename": "a.py"}])
+        self.assertEqual(code, 0, out)
+        encoded = w.urllib.parse.quote(special_base, safe="")
+        self.assertTrue(any(f"ref={encoded}" in r for r in fake.requests), fake.requests)
 
 
 if __name__ == "__main__":
