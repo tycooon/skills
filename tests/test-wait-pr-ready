@@ -1818,16 +1818,20 @@ class FakeGh:
     workflow_files may be {name: content} (same for all refs) or per-ref via base_workflow_files."""
 
     def __init__(self, graphql, runs=(), statuses=(), workflows=1, workflow_files=None,
-                 base_workflow_files=_SAME_AS_HEAD, pr_files=None, workflow_states=None, extra_entries=()):
+                 base_workflow_files=_SAME_AS_HEAD, ref_workflow_files=None, pr_files=None,
+                 workflow_states=None, extra_entries=()):
         self.graphql, self.runs, self.statuses, self.workflows = list(graphql), list(runs), list(statuses), workflows
         self.workflow_files = workflow_files
         self.base_workflow_files = base_workflow_files
+        self.ref_workflow_files = dict(ref_workflow_files) if ref_workflow_files is not None else None
         self.pr_files = pr_files
         self.workflow_states = workflow_states
         self.extra_entries = list(extra_entries)
         self.polls, self.queries, self.requests = 0, [], []
 
     def _files_for_ref(self, ref):
+        if self.ref_workflow_files is not None and ref in self.ref_workflow_files:
+            return self.ref_workflow_files[ref]
         if self.base_workflow_files is not _SAME_AS_HEAD and ref != HEAD:
             return self.base_workflow_files
         return self.workflow_files
@@ -2188,19 +2192,35 @@ class FilterPatternMatcher(unittest.TestCase):
 
 
 class WorkflowTriggerProof(unittest.TestCase):
-    def unchecked_pr(self, base="master", head_branch="feat", is_fork=False):
+    def unchecked_pr(self, base="master", head_branch="feat", is_fork=False, *,
+                     base_oid=None, default_branch=None, default_oid=None,
+                     changed_files=None, commit_count=None):
+        commits = {"nodes": [{"commit": {"oid": HEAD, "committedDate": "2026-10-15T09:00:00Z", "statusCheckRollup": None}}]}
+        if commit_count is not None:
+            commits["totalCount"] = commit_count
+        extra = {}
+        if base_oid is not None:
+            extra["baseRefOid"] = base_oid
+        if default_branch is not None:
+            extra["defaultBranchName"] = default_branch
+        if default_oid is not None:
+            extra["defaultBranchOid"] = default_oid
+        if changed_files is not None:
+            extra["changedFiles"] = changed_files
         return ready_pr(
             baseRefName=base,
             headRefName=head_branch,
             isCrossRepository=is_fork,
-            commits={"nodes": [{"commit": {"oid": HEAD, "committedDate": "2026-10-15T09:00:00Z", "statusCheckRollup": None}}]},
+            commits=commits,
+            **extra,
         )
 
     def run_with_gh(self, prs, workflow_files, pr_files, *, args=(), runs=0, status_hint=None,
                     workflow_states=None, merge_fake=None, base_workflow_files=_SAME_AS_HEAD,
-                    extra_entries=(), workflow_count=None, recent_checks=0):
+                    ref_workflow_files=None, extra_entries=(), workflow_count=None, recent_checks=0):
         fake = FakeGh([], workflow_files=workflow_files, base_workflow_files=base_workflow_files,
-                      pr_files=pr_files, workflow_states=workflow_states, extra_entries=extra_entries)
+                      ref_workflow_files=ref_workflow_files, pr_files=pr_files,
+                      workflow_states=workflow_states, extra_entries=extra_entries)
         reads = iter(prs)
         clock = [w.ts("2026-10-15T10:00:00Z")]
         waits = []
@@ -2399,12 +2419,37 @@ class WorkflowTriggerProof(unittest.TestCase):
         )
         self.assertEqual(code, 0, out)
 
-    def test_more_than_300_changed_files_is_unknown(self):
+    def test_3000_file_limit_and_1000_commit_limit_boundaries(self):
         wf = "on:\n  pull_request:\n    paths: ['src/**']\n"
-        many = [{"filename": f"docs/f{i}.md"} for i in range(301)]
-        code, out, _, _, _ = self.run_with_gh([self.unchecked_pr()] * 30, {"ci.yml": wf}, many)
+        # 3,000 docs files is within GitHub's documented limit -> proven skip (exit 0).
+        at_limit = [{"filename": f"docs/f{i}.md"} for i in range(3000)]
+        code, out, _, _, _ = self.run_with_gh([self.unchecked_pr()] * 20, {"ci.yml": wf}, at_limit)
+        self.assertEqual(code, 0, out)
+
+        # 3,001 files via pagination -> unknown (exit 19).
+        over_limit = [{"filename": f"docs/f{i}.md"} for i in range(3001)]
+        code, out, _, _, _ = self.run_with_gh([self.unchecked_pr()] * 30, {"ci.yml": wf}, over_limit)
         self.assertEqual(code, 19, out)
-        self.assertIn("more than 300 files", out)
+        self.assertIn("more than 3000 files", out)
+
+        # GraphQL changedFiles > 3000 also catches PRs past the REST endpoint's 3,000-file cap.
+        code, out, _, _, fake = self.run_with_gh(
+            [self.unchecked_pr(changed_files=3001)] * 30, {"ci.yml": wf}, [{"filename": "docs/a.md"}],
+        )
+        self.assertEqual(code, 19, out)
+        self.assertIn("more than 3000 files", out)
+        self.assertFalse(any("/files?" in r for r in fake.requests), fake.requests)
+
+        # 1,000 commits -> proven skip; 1,001 commits -> unknown (exit 19).
+        code, out, _, _, _ = self.run_with_gh(
+            [self.unchecked_pr(commit_count=1000)] * 20, {"ci.yml": wf}, [{"filename": "docs/a.md"}],
+        )
+        self.assertEqual(code, 0, out)
+        code, out, _, _, _ = self.run_with_gh(
+            [self.unchecked_pr(commit_count=1001)] * 30, {"ci.yml": wf}, [{"filename": "docs/a.md"}],
+        )
+        self.assertEqual(code, 19, out)
+        self.assertIn("more than 1000 commits", out)
 
     def test_trigger_result_is_cached_per_head_and_api_errors_retry(self):
         wf = "on: pull_request\n"
@@ -2593,14 +2638,110 @@ class WorkflowTriggerProof(unittest.TestCase):
 
     def test_ref_is_url_encoded_and_cache_keys_by_head_and_base(self):
         wf = "on:\n  pull_request:\n    branches: ['release/**']\n"
-        # First 8 reads target a branch with special chars (#, &, +) that triggers; wait past CI_SETTLE,
-        # then retarget PR to master (does not trigger) -> re-evaluates and exits 0!
+        # First 7 reads target a branch with special chars (#, &, +) that triggers; wait past CI_SETTLE,
+        # then retarget PR to master (does not trigger) -> resets settle timer for master, re-evaluates and exits 0.
         special_base = "release/v1#2+a&b"
-        prs = [self.unchecked_pr(base=special_base)] * 7 + [self.unchecked_pr(base="master")] * 5
+        prs = [self.unchecked_pr(base=special_base)] * 7 + [self.unchecked_pr(base="master")] * 7
         code, out, _, _, fake = self.run_with_gh(prs, {"ci.yml": wf}, [{"filename": "a.py"}])
         self.assertEqual(code, 0, out)
         encoded = w.urllib.parse.quote(special_base, safe="")
         self.assertTrue(any(f"ref={encoded}" in r for r in fake.requests), fake.requests)
+
+    def test_pull_request_activity_types(self):
+        for activity in ("reopened", "ready_for_review", "labeled"):
+            with self.subTest(activity=activity):
+                wf = f"on:\n  pull_request:\n    types: [{activity}]\n"
+                code, out, _, _, _ = self.run_with_gh([self.unchecked_pr()] * 30, {"ci.yml": wf}, [{"filename": "a.py"}])
+                self.assertEqual(code, 19, out)
+                self.assertIn("cannot be ruled out", out)
+
+        # `closed` can never produce a run for an open, ready PR's head -> proven skip.
+        wf_closed = "on:\n  pull_request:\n    types: [closed]\n"
+        code, out, _, _, _ = self.run_with_gh([self.unchecked_pr()] * 20, {"ci.yml": wf_closed}, [{"filename": "a.py"}])
+        self.assertEqual(code, 0, out)
+
+        # Non-matching branch filter still proves skip even for `reopened`.
+        wf_other_branch = "on:\n  pull_request:\n    types: [reopened]\n    branches: [release/**]\n"
+        code, out, _, _, _ = self.run_with_gh(
+            [self.unchecked_pr(base="master")] * 20, {"ci.yml": wf_other_branch}, [{"filename": "a.py"}],
+        )
+        self.assertEqual(code, 0, out)
+
+    def test_pull_request_target_reads_default_branch_and_annotates_exit_19(self):
+        # PR targets release/1 (no workflows on head/base), default branch master has pull_request_target.
+        code, out, _, _, fake = self.run_with_gh(
+            [self.unchecked_pr(base="release/1", default_branch="master")] * 30,
+            {},
+            [{"filename": "README.md"}],
+            ref_workflow_files={
+                HEAD: {},
+                "release/1": {},
+                "master": {"triage.yml": "on: pull_request_target\n"},
+            },
+        )
+        self.assertEqual(code, 19, out)
+        self.assertIn("triage.yml (pull_request_target: runs attach to the default-branch SHA, not head_sha)", out)
+        self.assertTrue(any("contents/.github/workflows?ref=master" in r for r in fake.requests), fake.requests)
+
+        # Default branch master has pull_request only (not pull_request_target) -> proven skip on release/1.
+        code, out, _, _, _ = self.run_with_gh(
+            [self.unchecked_pr(base="release/1", default_branch="master")] * 20,
+            {},
+            [{"filename": "README.md"}],
+            ref_workflow_files={
+                HEAD: {},
+                "release/1": {},
+                "master": {"ci.yml": "on: pull_request\n"},
+            },
+        )
+        self.assertEqual(code, 0, out)
+
+        # Same-repo PR changes pull_request_target to workflow_dispatch on head -> base still triggers -> unknown (19).
+        code, out, _, _, _ = self.run_with_gh(
+            [self.unchecked_pr(base="master", default_branch="master")] * 30,
+            {"triage.yml": "on: workflow_dispatch\n"},
+            [{"filename": ".github/workflows/triage.yml"}],
+            base_workflow_files={"triage.yml": "on: pull_request_target\n"},
+        )
+        self.assertEqual(code, 19, out)
+        self.assertIn("differs between head and base", out)
+
+    def test_merge_recheck_revalidates_proof_on_retarget_and_base_move(self):
+        wf = "on:\n  pull_request:\n    branches: [main]\n"
+        # First 7 reads target develop (proves none-trigger right after CI_SETTLE);
+        # the --merge recheck read sees the PR retargeted to main -> must NOT reuse cached exemption!
+        merged = MergeFake()
+        prs = [self.unchecked_pr(base="develop", base_oid="1" * 40)] * 7 + [
+            self.unchecked_pr(base="main", base_oid="2" * 40),
+        ]
+        code, out, _, _, _ = self.run_with_gh(
+            prs, {"ci.yml": wf}, [{"filename": "a.py"}], args=["--merge"], merge_fake=merged,
+        )
+        self.assertEqual(code, 17, out)
+        self.assertIn("merge refused:", out)
+        self.assertEqual(merged.merge_calls, [])
+
+        # Same base branch, but baseRefOid advances on the --merge recheck to a commit that adds a triggering workflow.
+        merged2 = MergeFake()
+        old_base, new_base = "1" * 40, "2" * 40
+        prs2 = [self.unchecked_pr(base="master", base_oid=old_base)] * 7 + [
+            self.unchecked_pr(base="master", base_oid=new_base),
+        ]
+        code, out, _, _, _ = self.run_with_gh(
+            prs2,
+            {"manual.yml": "on: workflow_dispatch\n"},
+            [{"filename": "a.py"}],
+            ref_workflow_files={
+                HEAD: {"manual.yml": "on: workflow_dispatch\n"},
+                old_base: {"manual.yml": "on: workflow_dispatch\n"},
+                new_base: {"manual.yml": "on: workflow_dispatch\n", "ci.yml": "on: pull_request\n"},
+            },
+            args=["--merge"],
+            merge_fake=merged2,
+        )
+        self.assertEqual(code, 17, out)
+        self.assertIn("merge refused:", out)
+        self.assertEqual(merged2.merge_calls, [])
 
 
 if __name__ == "__main__":

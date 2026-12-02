@@ -90,14 +90,19 @@ Options:
   --no-ci           the repository has no CI at all (or this head has been verified
                     by hand to trigger no CI), so skip the checks gate from the
                     first read. Without it, a repository with no Actions workflow
-                    (absent or empty .github/workflows/ at both head and base)
-                    and no check on its base branch's tip or its last few merged
-                    heads has none to pass from the first read; otherwise a head
-                    still without checks CI_SETTLE after the waiter first saw it
-                    counts as having none to pass only on GitHub when no workflow
-                    ran for the head and every active workflow's triggers are
-                    proven to skip it (organisation or ruleset required workflows
-                    live outside the repository and are not covered by this proof).
+                    (absent or empty .github/workflows/ at head, base, and default
+                    branch) and no check on its base branch's tip or its last few
+                    merged heads has none to pass from the first read; otherwise a
+                    head still without checks CI_SETTLE after the waiter first saw
+                    it counts as having none to pass only on GitHub when no
+                    workflow ran for the head and every active workflow's triggers
+                    are proven to skip it (organisation or ruleset required
+                    workflows live outside the repository and are not covered by
+                    this proof; pull_request_target runs attach to the
+                    default-branch SHA rather than head_sha, so a repo whose only
+                    matching workflow uses pull_request_target exits 19 and needs
+                    --no-ci once verified; GitHub's internal diff-timeout fallback
+                    on path filters also cannot be observed from outside).
                     Otherwise (including external CI with no workflows, or GitLab)
                     it waits up to CI_MISSING_LIMIT and exits 19.
   --reviewer LOGIN  the AI reviewer's account; its reviews count even
@@ -215,6 +220,7 @@ GL_MERGE_FLAGS = {"squash": "--squash", "merge": None, "rebase": "--rebase"}
 QUERY_TEMPLATE = """
 query($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) {
+    defaultBranchRef { name target { oid } }
     pullRequest(number: $number) {
       state
       title
@@ -222,7 +228,9 @@ query($owner: String!, $name: String!, $number: Int!) {
       headRefOid
       headRefName
       baseRefName
+      baseRefOid
       isCrossRepository
+      changedFiles
       updatedAt
       mergeable
       mergeStateStatus
@@ -256,6 +264,7 @@ query($owner: String!, $name: String!, $number: Int!) {
         nodes { author { login } body createdAt }
       }
       commits(last: 1) {
+        totalCount
         nodes {
           commit {
             oid
@@ -369,9 +378,14 @@ def graphql(query, **variables):
 
 
 def read_pr(owner, name, number):
-    pr = graphql(QUERY_NO_CHECKS if checks_unreadable else QUERY, owner=owner, name=name, number=number)["repository"]["pullRequest"]
+    repo = graphql(QUERY_NO_CHECKS if checks_unreadable else QUERY, owner=owner, name=name, number=number)["repository"]
+    pr = repo["pullRequest"]
     if pr is None:
         raise RuntimeError("no such pull request")
+    default_ref = repo.get("defaultBranchRef") or {}
+    if default_ref.get("name"):
+        pr["defaultBranchName"] = default_ref["name"]
+        pr["defaultBranchOid"] = (default_ref.get("target") or {}).get("oid")
     if checks_unreadable:
         for node in pr["commits"]["nodes"]:
             node["commit"]["statusCheckRollup"] = actions_rollup(owner, name, node["commit"]["oid"])
@@ -613,9 +627,13 @@ NON_PR_HEAD_EVENTS = frozenset({
     "schedule", "status", "watch", "workflow_call", "workflow_dispatch", "workflow_run",
 })
 KNOWN_EVENTS = frozenset(RELEVANT_TRIGGERS) | NON_PR_HEAD_EVENTS
-PR_TRIGGER_TYPES = frozenset({"opened", "synchronize"})
-# GitHub evaluates path filters against the first 300 changed files of a PR.
-GH_MAX_FILTER_FILES = 300
+PR_ALWAYS_TRIGGER_TYPES = frozenset({"opened", "synchronize"})
+# Only `closed` cannot produce a run for an open, ready PR's head; all other
+# activity types (reopened, ready_for_review, labeled, edited, ...) may have fired.
+PR_NEVER_OPEN_HEAD_TYPES = frozenset({"closed"})
+# GitHub's documented diff limits for path-filter evaluation.
+GH_MAX_FILTER_FILES = 3000
+GH_MAX_FILTER_COMMITS = 1000
 
 
 class WorkflowParseError(Exception):
@@ -1052,18 +1070,21 @@ def _admits_paths(cfg, changed_files):
     return True
 
 
-def workflow_would_trigger(triggers, *, base_branch, head_branch, is_fork, changed_files, too_many_files=False):
+def workflow_would_trigger(triggers, *, base_branch, head_branch, is_fork, changed_files,
+                           too_many_files=False, too_many_commits=False, events=None):
     """Evaluate parsed `on:` triggers for a PR head.
 
     Returns "trigger", "skip", or ("unknown", reason).
     """
+    allowed_events = set(events) if events is not None else set(RELEVANT_TRIGGERS)
     unknown_reason = None
     try:
         for ev in ("pull_request", "pull_request_target"):
-            if ev not in triggers:
+            if ev not in allowed_events or ev not in triggers:
                 continue
             cfg = triggers[ev]
-            if "types" in cfg and not (set(cfg["types"]) & PR_TRIGGER_TYPES):
+            ev_types = set(cfg["types"]) if "types" in cfg else None
+            if ev_types is not None and ev_types <= PR_NEVER_OPEN_HEAD_TYPES:
                 continue
             if not _admits_branch(cfg, base_branch):
                 continue
@@ -1071,13 +1092,18 @@ def workflow_would_trigger(triggers, *, base_branch, head_branch, is_fork, chang
                 if too_many_files:
                     unknown_reason = unknown_reason or f"PR changes more than {GH_MAX_FILTER_FILES} files"
                     continue
+                if too_many_commits:
+                    unknown_reason = unknown_reason or f"PR has more than {GH_MAX_FILTER_COMMITS} commits"
+                    continue
                 if not changed_files:
                     unknown_reason = unknown_reason or "PR has no changed files to check against path filters"
                     continue
                 if not _admits_paths(cfg, changed_files):
                     continue
-            return "trigger"
-        if "push" in triggers and not is_fork:
+            if ev_types is None or (ev_types & PR_ALWAYS_TRIGGER_TYPES):
+                return "trigger"
+            unknown_reason = unknown_reason or f"{ev} activity types ({', '.join(cfg['types'])}) cannot be ruled out"
+        if "push" in allowed_events and "push" in triggers and not is_fork:
             cfg = triggers["push"]
             tags_only = ("tags" in cfg or "tags-ignore" in cfg) and "branches" not in cfg and "branches-ignore" not in cfg
             if not tags_only:
@@ -1105,7 +1131,8 @@ def gh_pr_changed_files(owner, name, number):
     """(files, too_many) for a PR's whole diff, including previous_filename on renames."""
     files = []
     count = 0
-    for page in range(1, 5):
+    max_pages = GH_MAX_FILTER_FILES // 100 + 1
+    for page in range(1, max_pages + 1):
         r = gh(["api", f"repos/{owner}/{name}/pulls/{number}/files?per_page=100&page={page}"])
         if r.returncode != 0:
             raise RuntimeError(r.stderr.strip() or "gh api pulls/files failed")
@@ -1177,17 +1204,25 @@ def _gh_read_workflow(owner, name, path, ref):
 
 
 def gh_has_workflow_files(owner, name, number, pr, head):
-    """Check whether .github/workflows/ has any workflow file at head or base.
+    """Check whether .github/workflows/ has any workflow file at head, base, or default branch.
 
     Returns (has_files, reason, retryable) where has_files is True, False (proven
-    empty/absent on both sides), or None (could not prove)."""
+    empty/absent on all checked refs), or None (could not prove)."""
     is_fork = bool(pr.get("isCrossRepository"))
     base_branch = pr["baseRefName"]
+    base_ref = pr.get("baseRefOid") or base_branch
+    default_branch = pr.get("defaultBranchName")
+    default_ref = pr.get("defaultBranchOid") or default_branch
     try:
-        base_entries = _gh_list_workflows(owner, name, base_branch)
+        base_entries = _gh_list_workflows(owner, name, base_ref)
         if base_entries:
             return (True, None, False)
+        if default_branch and default_branch != base_branch:
+            if _gh_list_workflows(owner, name, default_ref):
+                return (True, None, False)
         if is_fork:
+            if isinstance(pr.get("changedFiles"), int) and pr["changedFiles"] > GH_MAX_FILTER_FILES:
+                return (None, "fork PR may add .github/workflows/", False)
             changed_files, too_many = gh_pr_changed_files(owner, name, number)
             if too_many or any(f.startswith(".github/workflows/") for f in changed_files):
                 return (None, "fork PR may add .github/workflows/", False)
@@ -1200,6 +1235,20 @@ def gh_has_workflow_files(owner, name, number, pr, head):
         return (None, f"could not list .github/workflows: {e}", True)
 
 
+def _format_trigger_name(wf_name, triggers, *, base_branch, head_branch, is_fork, changed_files,
+                         too_many_files, too_many_commits):
+    """Annotate workflows that only trigger via pull_request_target: their runs attach to
+    the default-branch SHA rather than head_sha and are invisible to head_sha queries."""
+    non_target = workflow_would_trigger(
+        triggers, base_branch=base_branch, head_branch=head_branch, is_fork=is_fork,
+        changed_files=changed_files, too_many_files=too_many_files, too_many_commits=too_many_commits,
+        events=("pull_request", "push"),
+    )
+    if non_target != "trigger" and "pull_request_target" in triggers:
+        return f"{wf_name} (pull_request_target: runs attach to the default-branch SHA, not head_sha)"
+    return wf_name
+
+
 def gh_workflow_triggers(owner, name, number, pr, head):
     """Prove whether any active Actions workflow would trigger for this PR head.
 
@@ -1210,16 +1259,26 @@ def gh_workflow_triggers(owner, name, number, pr, head):
     """
     is_fork = bool(pr.get("isCrossRepository"))
     base_branch = pr["baseRefName"]
+    base_ref = pr.get("baseRefOid") or base_branch
+    default_branch = pr.get("defaultBranchName")
+    default_ref = pr.get("defaultBranchOid") or default_branch
     head_branch = pr.get("headRefName")
-    try:
-        changed_files, too_many = gh_pr_changed_files(owner, name, number)
-    except (RuntimeError, subprocess.SubprocessError, ValueError, KeyError, TypeError) as e:
-        return ("unknown", f"could not read PR files: {e}", True)
+    commit_count = (pr.get("commits") or {}).get("totalCount")
+    too_many_commits = isinstance(commit_count, int) and commit_count > GH_MAX_FILTER_COMMITS
+    if isinstance(pr.get("changedFiles"), int) and pr["changedFiles"] > GH_MAX_FILTER_FILES:
+        changed_files, too_many = [], True
+    else:
+        try:
+            changed_files, too_many = gh_pr_changed_files(owner, name, number)
+        except (RuntimeError, subprocess.SubprocessError, ValueError, KeyError, TypeError) as e:
+            return ("unknown", f"could not read PR files: {e}", True)
     if is_fork and (too_many or any(f.startswith(".github/workflows/") for f in changed_files)):
         return ("unknown", "fork PR modifies .github/workflows/", False)
+    check_default = bool(default_branch and default_branch != base_branch)
     try:
-        base_entries = _gh_list_workflows(owner, name, base_branch)
+        base_entries = _gh_list_workflows(owner, name, base_ref)
         head_entries = base_entries if is_fork else _gh_list_workflows(owner, name, head)
+        default_entries = _gh_list_workflows(owner, name, default_ref) if check_default else {}
     except WorkflowParseError as e:
         return ("unknown", str(e), False)
     except (RuntimeError, subprocess.SubprocessError, ValueError, KeyError, TypeError) as e:
@@ -1231,58 +1290,97 @@ def gh_workflow_triggers(owner, name, number, pr, head):
 
     base_entries = _active(base_entries)
     head_entries = base_entries if is_fork else _active(head_entries)
+    default_entries = _active(default_entries) if check_default else {}
     all_names = sorted(set(head_entries) | set(base_entries))
+    total_workflows = len(set(all_names) | set(default_entries))
+    blob_cache = {}
 
-    def _eval_raw(raw):
+    def _read_entry(entry, ref):
+        sha = entry.get("sha")
+        if sha and sha in blob_cache:
+            return blob_cache[sha]
+        raw = _gh_read_workflow(owner, name, entry["path"], ref)
+        if sha:
+            blob_cache[sha] = raw
+        return raw
+
+    def _eval_raw(raw, events=None):
         try:
             triggers = parse_workflow_on(raw)
         except WorkflowParseError as e:
-            return ("unknown", str(e))
-        return workflow_would_trigger(
+            return ("unknown", str(e)), None
+        res = workflow_would_trigger(
             triggers, base_branch=base_branch, head_branch=head_branch,
-            is_fork=is_fork, changed_files=changed_files, too_many_files=too_many,
+            is_fork=is_fork, changed_files=changed_files,
+            too_many_files=too_many, too_many_commits=too_many_commits,
+            events=events,
         )
+        return res, triggers
 
     triggering, unknowns = [], []
+    seen_triggering = set()
     for wf_name in all_names:
         he = head_entries.get(wf_name)
         be = base_entries.get(wf_name)
         try:
             if is_fork:
-                raw = _gh_read_workflow(owner, name, be["path"], base_branch)
-                res = _eval_raw(raw)
+                raw = _read_entry(be, base_ref)
+                res, triggers = _eval_raw(raw)
                 if res == "trigger":
-                    triggering.append(wf_name)
+                    label = _format_trigger_name(
+                        wf_name, triggers, base_branch=base_branch, head_branch=head_branch,
+                        is_fork=is_fork, changed_files=changed_files,
+                        too_many_files=too_many, too_many_commits=too_many_commits,
+                    )
+                    triggering.append(label)
+                    seen_triggering.add(wf_name)
                 elif isinstance(res, tuple):
                     unknowns.append((wf_name, res[1]))
             elif he and be:
-                if he.get("sha") and he.get("sha") == be.get("sha"):
-                    raw_head = raw_base = _gh_read_workflow(owner, name, he["path"], head)
-                else:
-                    raw_head = _gh_read_workflow(owner, name, he["path"], head)
-                    raw_base = _gh_read_workflow(owner, name, be["path"], base_branch)
+                raw_head = _read_entry(he, head)
+                raw_base = _read_entry(be, base_ref)
                 if raw_head == raw_base:
-                    res = _eval_raw(raw_head)
+                    res, triggers = _eval_raw(raw_head)
                     if res == "trigger":
-                        triggering.append(wf_name)
+                        label = _format_trigger_name(
+                            wf_name, triggers, base_branch=base_branch, head_branch=head_branch,
+                            is_fork=is_fork, changed_files=changed_files,
+                            too_many_files=too_many, too_many_commits=too_many_commits,
+                        )
+                        triggering.append(label)
+                        seen_triggering.add(wf_name)
                     elif isinstance(res, tuple):
                         unknowns.append((wf_name, res[1]))
                 else:
-                    if _eval_raw(raw_head) != "skip" or _eval_raw(raw_base) != "skip":
+                    if _eval_raw(raw_head)[0] != "skip" or _eval_raw(raw_base)[0] != "skip":
                         unknowns.append((wf_name, "differs between head and base and may trigger"))
             else:
-                side, entry, side_ref = ("head", he, head) if he else ("base", be, base_branch)
-                raw = _gh_read_workflow(owner, name, entry["path"], side_ref)
-                if _eval_raw(raw) != "skip":
+                side, entry, side_ref = ("head", he, head) if he else ("base", be, base_ref)
+                raw = _read_entry(entry, side_ref)
+                if _eval_raw(raw)[0] != "skip":
                     unknowns.append((wf_name, f"only on {side} and may trigger"))
         except (RuntimeError, subprocess.SubprocessError) as e:
             return ("unknown", f"could not read {wf_name}: {e}", True)
+    # GitHub runs pull_request_target workflows from the repository's default branch,
+    # even when the PR targets another base branch.
+    for wf_name, de in sorted(default_entries.items()):
+        try:
+            raw_default = _read_entry(de, default_ref)
+            res, _ = _eval_raw(raw_default, events=("pull_request_target",))
+            if res == "trigger":
+                if wf_name not in seen_triggering:
+                    triggering.append(f"{wf_name} (pull_request_target: runs attach to the default-branch SHA, not head_sha)")
+                    seen_triggering.add(wf_name)
+            elif isinstance(res, tuple):
+                unknowns.append((wf_name, f"on default branch {default_branch}: {res[1]}"))
+        except (RuntimeError, subprocess.SubprocessError) as e:
+            return ("unknown", f"could not read {wf_name} on {default_branch}: {e}", True)
     if triggering:
         return ("some-trigger", triggering, False)
     if unknowns:
         wf_name, reason = unknowns[0]
         return ("unknown", f"{wf_name}: {reason}", False)
-    return ("none-trigger", len(all_names), False)
+    return ("none-trigger", total_workflows, False)
 
 
 def github_actions_status():
@@ -2031,8 +2129,11 @@ def main(argv=None, now=time.time, sleep=time.sleep):
         print(f"unsupported: {args.url} is neither a GitHub PR nor a GitLab MR URL", file=sys.stderr)
         return 2
     state = {"expected": args.head, "head_seen": args.head is None, "reviews": None,
-             "seen_at": {}, "workflows": None, "triggers": {}, "wf_files": {}, "ci_missing": None}
+             "seen_at": {}, "workflows": None, "recent_checks": {}, "triggers": {}, "wf_files": {}, "ci_missing": None}
     same_authored_lines = base_sync_test(host)
+
+    def proof_key(pr, head):
+        return (head, pr["baseRefName"], pr.get("baseRefOid"), pr.get("defaultBranchName"), pr.get("defaultBranchOid"))
 
     def without_checks(pr, head):
         """Why the head has no checks to wait for, or False while some may still come."""
@@ -2043,21 +2144,24 @@ def main(argv=None, now=time.time, sleep=time.sleep):
             return False
         if state["workflows"] is None:
             state["workflows"] = host["workflow_count"]()
-        cache_key = (head, pr["baseRefName"])
+        cache_key = proof_key(pr, head)
+        seen_key = (head, pr["baseRefName"])
         has_wf_files = None
         wf_files_reason = None
         # No workflow and not a check on any recent head either: the repository has no CI
         # at all, as release's step 1 defines it, once .github/workflows/ is proven empty
-        # or absent on both head and base.
+        # or absent on head, base, and default branch.
         if state["workflows"] == 0:
-            if state.get("recent_checks") is None:
-                state["recent_checks"] = host["recent_checks"](pr["baseRefName"])
-            if state["recent_checks"] == 0 and checks_unreadable:
+            base = pr["baseRefName"]
+            if base not in state["recent_checks"]:
+                state["recent_checks"][base] = host["recent_checks"](base)
+            recent = state["recent_checks"][base]
+            if recent == 0 and checks_unreadable:
                 # A GitHub App's check, outside Actions, is invisible to this token: no workflow
                 # and no status says nothing about whether the repository has CI.
                 raise ChecksUnreadable(
                     f"checks are unreadable with this token, and the repository has no Actions workflow and no commit "
-                    f"status on {pr['baseRefName']} or recently merged heads, so whether it has CI can't be told; "
+                    f"status on {base} or recently merged heads, so whether it has CI can't be told; "
                     f"pass --no-ci if it really has none")
             cached_wf = state["wf_files"].get(cache_key)
             if cached_wf is None or (cached_wf[3] and now() - cached_wf[2] >= TRIGGER_RETRY):
@@ -2065,14 +2169,14 @@ def main(argv=None, now=time.time, sleep=time.sleep):
                 cached_wf = (has_wf_files, wf_files_reason, now(), retryable)
                 state["wf_files"][cache_key] = cached_wf
             has_wf_files, wf_files_reason = cached_wf[0], cached_wf[1]
-            if state["recent_checks"] == 0 and has_wf_files is False:
-                return f"no CI: the repository has no Actions workflow and no check on {pr['baseRefName']} or recently merged heads"
+            if recent == 0 and has_wf_files is False:
+                return f"no CI: the repository has no Actions workflow and no check on {base} or recently merged heads"
         # External CI (a GitHub App or commit status) posts its first check some time
         # after a push, so a repository where recent heads have checks waits before it counts.
-        if now() - state["seen_at"].setdefault(head, now()) < CI_SETTLE:
+        if now() - state["seen_at"].setdefault(seen_key, now()) < CI_SETTLE:
             return False
         if state["workflows"] == 0:
-            if state["recent_checks"] > 0:
+            if state["recent_checks"][pr["baseRefName"]] > 0:
                 state["ci_missing"] = ("unknown", f"external checks exist on {pr['baseRefName']} or recent heads and cannot be proven to skip this head")
                 return False
             if has_wf_files is None:
@@ -2092,7 +2196,7 @@ def main(argv=None, now=time.time, sleep=time.sleep):
             return False
         return False
 
-    def merge_when_ready(head, gates, mark):
+    def merge_when_ready(head, gates, mark, no_ci_key=None):
         """The exit-0 path with --merge: recheck, merge with the head guard, then confirm."""
         def refused(reason):
             # The mark lets a re-armed waiter (--refused) hold until the PR moves, so a
@@ -2115,8 +2219,11 @@ def main(argv=None, now=time.time, sleep=time.sleep):
             return refused(f"head moved to {pr['headRefOid']}")
         if not args.merge_rfc and RFC_TITLE.search(pr.get("title") or ""):
             return refused("it is titled [RFC]; only the owner merges it")
+        no_ci = gates["no_ci"]
+        if not args.no_ci and no_ci and proof_key(pr, head) != no_ci_key:
+            no_ci = without_checks(pr, head)
         ready, reasons = evaluate(
-            pr, no_ci=gates["no_ci"], reviewers=gates["reviewers"],
+            pr, no_ci=no_ci, reviewers=gates["reviewers"],
             same_authored_lines=lambda old, new, at: same_authored_lines(pr, old, new, at),
             hunks_between=host["changed_hunks"],
         )
@@ -2210,6 +2317,7 @@ def main(argv=None, now=time.time, sleep=time.sleep):
         if not state["head_seen"]:
             return (None, f"head {state['expected'][:12]} not on the PR yet"), mark
         gates["no_ci"] = without_checks(pr, head)
+        no_ci_key = proof_key(pr, head)
         ready, reasons = evaluate(pr, **gates)
         if state.get("ci_missing") and not has_checks(pr):
             verdict, detail = state["ci_missing"]
@@ -2246,7 +2354,7 @@ def main(argv=None, now=time.time, sleep=time.sleep):
         if ready:
             line = f"ready: {args.url} at {head}: " + "; ".join(reasons) + f"; activity {iso(mark)}"
             if args.merge:
-                return merge_when_ready(head, gates, mark), mark
+                return merge_when_ready(head, gates, mark, no_ci_key), mark
             return (0, line), mark
         # A run that ended unsuccessfully clears by no one's hand, as a failed check doesn't.
         if new_reviews and (runs_failed or not only_approvals(pr, state["seen"], **gates)):
@@ -2260,7 +2368,7 @@ def main(argv=None, now=time.time, sleep=time.sleep):
         reasons += abandoned
         if failures and mark > args.after:
             return (16, f"ci failed: {args.url} at {head}: " + "; ".join(reasons) + f"; activity {iso(mark)}"), mark
-        if state.get("ci_missing") and now() - state["seen_at"][head] >= CI_MISSING_LIMIT:
+        if state.get("ci_missing") and now() - state["seen_at"][(head, pr["baseRefName"])] >= CI_MISSING_LIMIT:
             verdict, detail = state["ci_missing"]
             mins = CI_MISSING_LIMIT // 60
             if verdict == "some-trigger":
