@@ -2926,7 +2926,7 @@ class WorkflowTriggerProof(unittest.TestCase):
             merge_fake=mf,
         )
         self.assertEqual(code, 17, out)
-        self.assertIn("CI still active or not green: CI", out)
+        self.assertIn("workflow runs still active: CI", out)
         self.assertEqual(mf.merge_calls, [])
 
         # 3. Failed run + --merge --no-ci -> exits 16 (ci failed), no merge.
@@ -3055,6 +3055,40 @@ class WorkflowTriggerProof(unittest.TestCase):
             branch_wf, [{"filename": "src/app.py"}],
             args=["--merge"],
             head_runs=[([], [], None), ([], [], None)],
+            merge_fake=mf,
+        )
+        self.assertEqual(code, 10, out)
+        self.assertEqual(len(mf.merge_calls), 1)
+
+    def test_merge_recheck_enforces_run_settle_when_green_check_appears(self):
+        branch_wf = {"ci.yml": "on:\n  pull_request:\n    branches: ['release/**']\n"}
+        unchecked = self.unchecked_pr(base="master")
+        green = ready_pr(baseRefName="master")
+        merged = ready_pr(state="MERGED", mergeCommit={"oid": "9" * 40})
+
+        # After 7 reads of backoff [60, 60, 120, 120, 120, 120] = 600s (10 min), clock is 10:10:00Z.
+        # 1. Newly visible green check + completed run younger than RUN_SETTLE (30 s old) -> exit 17, 0 merges.
+        mf = MergeFake()
+        young_oldest = w.ts("2026-10-15T10:09:30Z")
+        code, out, _, _, _ = self.run_with_gh(
+            [unchecked] * 7 + [green],
+            branch_wf, [{"filename": "src/app.py"}],
+            args=["--merge"],
+            head_runs=[([], [], None), ([], [], young_oldest)],
+            merge_fake=mf,
+        )
+        self.assertEqual(code, 17, out)
+        self.assertIn("under 2 min old", out)
+        self.assertEqual(mf.merge_calls, [])
+
+        # 2. Same newly visible green check + completed run older than RUN_SETTLE (5 min old) -> merges (exit 10).
+        mf = MergeFake()
+        old_oldest = w.ts("2026-10-15T10:05:00Z")
+        code, out, _, _, _ = self.run_with_gh(
+            [unchecked] * 7 + [green, merged],
+            branch_wf, [{"filename": "src/app.py"}],
+            args=["--merge"],
+            head_runs=[([], [], None), ([], [], old_oldest)],
             merge_fake=mf,
         )
         self.assertEqual(code, 10, out)

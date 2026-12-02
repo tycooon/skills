@@ -2214,7 +2214,52 @@ def main(argv=None, now=time.time, sleep=time.sleep):
             return False
         return False
 
-    def merge_when_ready(head, gates, mark, no_ci_key=None):
+    def check_readiness(pr, head):
+        """One readiness decision shared by the wait loop and the --merge recheck.
+
+        Returns (ready, reasons, gates, runs, runs_failed, checks_only).
+        """
+        gates = {
+            "reviewers": reviewers,
+            "same_authored_lines": lambda o, n, at: same_authored_lines(pr, o, n, at),
+            "hunks_between": host["changed_hunks"],
+            "no_ci": without_checks(pr, head),
+        }
+        ready, reasons = evaluate(pr, **gates)
+        if state.get("ci_missing") and not has_checks(pr):
+            verdict, detail = state["ci_missing"]
+            if verdict == "some-trigger":
+                wait_msg = f"no workflow run yet for a head that {', '.join(detail)} should run on"
+            elif verdict == "none-trigger-path":
+                wait_msg = "no workflow run, and the head is exempt only because its files match no path filter"
+            else:
+                wait_msg = f"no workflow run yet for a head whose workflows could not be read ({detail})"
+            reasons = [wait_msg if r == "no checks reported yet" else r for r in reasons]
+        checks_only = not ready and approval_state(
+            pr, gates["reviewers"], gates["same_authored_lines"], gates["hunks_between"]
+        )[0] and blocking_threads(pr, gates["reviewers"]) == 0 and has_checks(pr) and checks_still_running(pr)
+        runs_failed, runs_seen = [], []
+
+        def runs():
+            if not runs_seen:
+                runs_seen.append(host["head_runs"](head))
+            return runs_seen[0]
+
+        if ready and (not args.no_ci or args.merge):
+            running, runs_failed, oldest = runs()
+            if running:
+                ready = False
+                checks_only = True
+                reasons.append("workflow runs still active: " + ", ".join(sorted(set(running))[:5]))
+            elif runs_failed:
+                ready = False
+                reasons.append("workflow runs not green: " + ", ".join(sorted(runs_failed)[:5]))
+            elif oldest is not None and now() - oldest < RUN_SETTLE:
+                ready = False
+                reasons.append(f"runs for this head are under {RUN_SETTLE // 60} min old; another workflow may still start")
+        return ready, reasons, gates, runs, runs_failed, checks_only
+
+    def merge_when_ready(head, mark):
         """The exit-0 path with --merge: recheck, merge with the head guard, then confirm."""
         def refused(reason):
             # The mark lets a re-armed waiter (--refused) hold until the PR moves, so a
@@ -2237,29 +2282,9 @@ def main(argv=None, now=time.time, sleep=time.sleep):
             return refused(f"head moved to {pr['headRefOid']}")
         if not args.merge_rfc and RFC_TITLE.search(pr.get("title") or ""):
             return refused("it is titled [RFC]; only the owner merges it")
-        no_ci = gates["no_ci"]
-        if has_checks(pr):
-            no_ci = False
-        elif not args.no_ci and no_ci and proof_key(pr, head) != no_ci_key:
-            no_ci = without_checks(pr, head)
-        ready, reasons = evaluate(
-            pr, no_ci=no_ci, reviewers=gates["reviewers"],
-            same_authored_lines=lambda old, new, at: same_authored_lines(pr, old, new, at),
-            hunks_between=host["changed_hunks"],
-        )
+        ready, reasons, *_ = check_readiness(pr, head)
         if not ready:
-            if state.get("ci_missing") and state["ci_missing"][0] == "none-trigger-path":
-                reasons = [
-                    "no workflow run, and the head is exempt only because its files match no path filter"
-                    if r == "no checks reported yet" else r
-                    for r in reasons
-                ]
             return refused("not ready on the recheck: " + "; ".join(reasons))
-        running, runs_failed, oldest = host["head_runs"](head)
-        if running or runs_failed:
-            return refused("CI still active or not green: " + ", ".join(sorted(set(running + runs_failed))[:5]))
-        if not args.no_ci and no_ci and oldest is not None and now() - oldest < RUN_SETTLE:
-            return refused(f"runs for this head are under {RUN_SETTLE // 60} min old; another workflow may still start")
         try:
             merged = host["merge"](head, args.merge_method)
         except subprocess.SubprocessError as e:
@@ -2343,47 +2368,14 @@ def main(argv=None, now=time.time, sleep=time.sleep):
             return (None, "no new review activity"), mark
         if not state["head_seen"]:
             return (None, f"head {state['expected'][:12]} not on the PR yet"), mark
-        gates["no_ci"] = without_checks(pr, head)
-        no_ci_key = proof_key(pr, head)
-        ready, reasons = evaluate(pr, **gates)
-        if state.get("ci_missing") and not has_checks(pr):
-            verdict, detail = state["ci_missing"]
-            if verdict == "some-trigger":
-                wait_msg = f"no workflow run yet for a head that {', '.join(detail)} should run on"
-            elif verdict == "none-trigger-path":
-                wait_msg = "no workflow run, and the head is exempt only because its files match no path filter"
-            else:
-                wait_msg = f"no workflow run yet for a head whose workflows could not be read ({detail})"
-            reasons = [wait_msg if r == "no checks reported yet" else r for r in reasons]
-        state["checks_only"] = not ready and approval_state(
-            pr, gates["reviewers"], gates["same_authored_lines"], gates["hunks_between"]
-        )[0] and blocking_threads(pr, gates["reviewers"]) == 0 and has_checks(pr) and checks_still_running(pr)
-        runs_failed, runs_seen = [], []
-
-        def runs():
-            if not runs_seen:
-                runs_seen.append(host["head_runs"](head))
-            return runs_seen[0]
-
-        if ready and (not args.no_ci or args.merge):
-            running, runs_failed, oldest = runs()
-            if running:
-                ready = False
-                state["checks_only"] = True
-                reasons.append("workflow runs still active: " + ", ".join(sorted(set(running))[:5]))
-            elif runs_failed:
-                ready = False
-                reasons.append("workflow runs not green: " + ", ".join(sorted(runs_failed)[:5]))
-            elif not args.no_ci and oldest is not None and now() - oldest < RUN_SETTLE:
-                ready = False
-                reasons.append(f"runs for this head are under {RUN_SETTLE // 60} min old; another workflow may still start")
+        ready, reasons, gates, runs, runs_failed, state["checks_only"] = check_readiness(pr, head)
         if ready and mark <= args.refused:
             ready = False
             reasons.append(f"ready was refused at {iso(args.refused)}; no activity since")
         if ready:
             line = f"ready: {args.url} at {head}: " + "; ".join(reasons) + f"; activity {iso(mark)}"
             if args.merge:
-                return merge_when_ready(head, gates, mark, no_ci_key), mark
+                return merge_when_ready(head, mark), mark
             return (0, line), mark
         # A run that ended unsuccessfully clears by no one's hand, as a failed check doesn't.
         if new_reviews and (runs_failed or not only_approvals(pr, state["seen"], **gates)):
