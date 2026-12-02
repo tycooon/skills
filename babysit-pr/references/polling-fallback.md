@@ -1,0 +1,32 @@
+### Polling fallback
+
+Use the following loop only when the native PR-watch tool is unavailable and the runtime can't run the background waiter: one that kills background processes at the end of a turn, or has no way for one to resume the session, such as the Codex app, which resumes a thread only through its heartbeat automations. Keep `transport: polling` in the state file. Existing polling cadence, quiet cap and backup recovery remain unchanged.
+
+You run as one continuous, self-paced task — not a fresh invocation per round — so between rounds wait *without blocking*: hand control back and schedule yourself to resume, rather than a foreground `sleep` (which is typically blocked). In Claude Code that's `ScheduleWakeup`, the mechanism `/loop`'s dynamic mode uses; end the loop with its `stop` once a stop condition is met.
+
+For Codex app review watches, create heartbeat automations with `notificationPolicy=failed_runs_only` by default, unless the user asks for routine notifications. Keep that policy when updating or resuming an existing watch. It mutes routine app notifications while allowing failed-run alerts, and it does not pause the watch or change its schedule. Task messages are separate: change the heartbeat prompt's reporting rule only when the user asks for fewer messages in the task.
+
+Let the wait grow while the PR sits idle. How long to wait depends on one thing only — how many quiet rounds you have behind you right now, a quiet round being one where nothing had changed and there was nothing to do:
+
+| Quiet rounds in a row so far | Wait before the next round |
+|---|---|
+| 0 (the round you just ran did something) or 1 | 5 min — `delaySeconds: 300` |
+| 2 or 3 | 10 min — `600` |
+| 4 or 5 | 20 min — `1200` |
+| 6 or more | 30 min — `1800`, the cap |
+
+Read that table after every round and take the wait from it; don't track a wait that you double by hand. Any round that finds an update puts the count back to 0, so a PR that just came alive returns to a 5-minute pulse immediately, while one nobody has touched costs two wake-ups an hour instead of twelve. Never shorten a wait to keep your context warm — that buys nothing and burns a round.
+
+Measured from the last update, that puts rounds at 5, 10, 20, 30, 50 and 70 minutes, then every 30 after — about a dozen rounds to reach the 4-hour stop.
+
+Keep the wake-up's `reason` short — on a silent watch it's the one line the user sees each round. Each wake-up re-enters this skill, so it has to find your state somewhere: the target PR, when the PR itself last moved, how many quiet rounds have run in a row (back to 0 on any round that finds one — that count is what the table above reads), and the time the next round is due.
+
+**Keep that state in a file the next round reads, not in the wake-up message.** Passing it through the message seems natural and quietly wrecks the cadence: state changes whenever something lands, so you re-schedule to carry the new state forward, and because scheduling a resume replaces the pending one, every such carry-forward resets the interval from that moment. The wait you configured is then never the wait you get, and it stretches exactly when the watch is busiest — with nothing in the output to show for it, since no round was skipped, only postponed. A file separates the two concerns: **the schedule changes only when you deliberately change the schedule.** Keep the wake-up message thin and let it point at the file. Stop once about **4 hours** have passed with no movement, measured from that mark — which comes off the PR rather than out of your own bookkeeping, and never sits earlier than this watch's own start.
+
+Take that mark from the PR, not from your own bookkeeping. Read the actual time of the newest activity on it — commit, comment, review, CI result — rather than stamping "now" whenever a round happens to notice something. The two come apart in both directions: stamping now on a three-hour-old comment you only just read buys the watch four more hours it has not earned, and a round that misses an update leaves the mark stuck in the past, so the quiet cap can fire on a PR that is in fact moving. Reading the PR's own latest-activity time each round is self-correcting — a missed round costs nothing, because the next one sees the same activity and gets the same answer.
+
+That mark has one floor: **it never predates this watch.** Take it as the later of the PR's newest activity and the moment you started watching, so a fresh watch always runs its first round and then measures the cap from when it actually began. Without the floor, a PR last touched three days ago hands you a cap that expired long before the user asked for anything, and the watch stops on round one having done nothing — asking for a babysitter is asking you to *start* watching, and how stale the PR was on arrival says nothing about whether it's worth watching now. Note this is not the "stamping now" mistake above: that one lets any round restamp the mark on activity it merely noticed, over and over, buying unearned time every time. The floor applies once, at the start, and never again — from the first round on, the mark moves only on genuine new activity.
+
+**A scheduled resume can be lost, and nothing will tell you.** The wake-up is the only thing that brings the watch back, so one that never fires ends the watch as surely as a stop — with no error, no final report, and a last turn that looks finished. So when the watch starts, arm a backup heartbeat next to the wake-up: a recurring, session-only job that re-enters this skill on a fixed clock — in Claude Code, `CronCreate` on off-minutes every 15 minutes (e.g. `7,22,37,52 * * * *`). Its prompt reads the state file first and does nothing unless the next round is overdue — the due time you recorded has passed by a few minutes; only then does it run the round exactly as the wake-up would, arming the next wake-up included. It never paces the watch — the table above still does — it only caps what a lost resume can cost. Record its id in the state file and delete it (`CronDelete`) in the same turn as any stop: `ScheduleWakeup`'s `stop` does not touch it, and an orphaned heartbeat keeps re-entering a finished watch until it expires.
+
+If your runtime has no way to resume without blocking, don't busy-wait or fake the delay — tell the user this skill needs a scheduled-resume capability (e.g. running it on a recurring interval) and stop.
