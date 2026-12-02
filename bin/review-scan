@@ -537,7 +537,7 @@ def build_brief(w, r, rec, reason, siblings, now):
         if settled.get("weighed"):
             lines.append(f"- Threads weighed and left silent at that head: {', '.join(settled['weighed'])}.")
     if prev and prev.get("started") and not (settled and settled["at"] >= prev["started"]):
-        since = prev.get("unsettled_since") or prev["started"]
+        since = (prev.get("unsettled_since") if prev.get("head") == r["head"] else None) or prev["started"]
         lines.append(f"- An earlier run started {since} for head `{prev['head'][:12]}` and never settled: before posting,")
         lines.append("  check what of yours landed on the PR after that time, and don't post it again.")
     if siblings:

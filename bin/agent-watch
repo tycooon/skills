@@ -230,19 +230,10 @@ def pgid_alive(pgid):
         return True
 
 
-def _local_run_alive(pidfile, pid, own_pgid):
+def _local_run_alive(pidfile, pid):
     with contextlib.suppress(ChildProcessError):
         os.waitpid(pid, os.WNOHANG)
-    if our_pid(pidfile) == pid:
-        return True
-    return own_pgid and pgid_alive(pid)
-
-
-def _signal_local_run(pid, own_pgid, sig):
-    if own_pgid:
-        os.killpg(pid, sig)
-    else:
-        os.kill(pid, sig)
+    return our_pid(pidfile) == pid or pgid_alive(pid)
 
 
 def stop_local_run(pidfile, pid):
@@ -253,40 +244,40 @@ def stop_local_run(pidfile, pid):
     if our_pid(pidfile) != pid:
         return "already_exited", None
     try:
-        own_pgid = os.getpgid(pid) == pid
+        pgid = os.getpgid(pid)
     except ProcessLookupError:
         return "already_exited", None
     except PermissionError as e:
         return "refused", str(e)
+    if pgid != pid:
+        return "refused", f"pid {pid} does not own its process group (pgid {pgid})"
     try:
-        _signal_local_run(pid, own_pgid, signal.SIGTERM)
+        os.killpg(pid, signal.SIGTERM)
     except ProcessLookupError:
         return "already_exited", None
     except PermissionError as e:
         return "refused", str(e)
     deadline = time.monotonic() + LOCAL_STOP_GRACE
     while time.monotonic() < deadline:
-        if not _local_run_alive(pidfile, pid, own_pgid):
+        if not _local_run_alive(pidfile, pid):
             return "stopped", "SIGTERM"
         time.sleep(LOCAL_STOP_POLL)
-    if not _local_run_alive(pidfile, pid, own_pgid):
-        return "stopped", "SIGTERM"
-    if not own_pgid and our_pid(pidfile) != pid:
+    if not _local_run_alive(pidfile, pid):
         return "stopped", "SIGTERM"
     try:
-        _signal_local_run(pid, own_pgid, signal.SIGKILL)
+        os.killpg(pid, signal.SIGKILL)
     except ProcessLookupError:
         return "stopped", "SIGTERM"
     except PermissionError as e:
         return "refused", str(e)
     deadline = time.monotonic() + LOCAL_KILL_GRACE
     while time.monotonic() < deadline:
-        if not _local_run_alive(pidfile, pid, own_pgid):
+        if not _local_run_alive(pidfile, pid):
             return "stopped", "SIGKILL"
         time.sleep(LOCAL_STOP_POLL)
-    if not _local_run_alive(pidfile, pid, own_pgid):
+    if not _local_run_alive(pidfile, pid):
         return "stopped", "SIGKILL"
-    return "refused", f"process {'group ' if own_pgid else ''}{pid} still alive after SIGKILL"
+    return "refused", f"process group {pid} still alive after SIGKILL"
 
 
 def enforce_local_timeouts(w, now):
@@ -305,8 +296,7 @@ def enforce_local_timeouts(w, now):
         if not started:
             continue
         done = rec.get("settled")
-        if done and done.get("at") and done["at"] >= started:
-            continue
+        settled_after_start = bool(done and done.get("at") and done["at"] >= started)
         try:
             elapsed = (now - parse_time(started)).total_seconds()
         except (ValueError, TypeError):
@@ -329,6 +319,12 @@ def enforce_local_timeouts(w, now):
             continue
         with contextlib.suppress(OSError):
             pidfile.unlink()
+        if settled_after_start:
+            notes.append(
+                f"{key}: reaped settled run started {started} still alive after {format_duration(timeout)} "
+                f"(stopped pid {pid} via {detail}); settlement preserved"
+            )
+            continue
         run["timed_out"] = True
         run["timeout_at"] = iso(now)
         run["timeout_seconds"] = timeout
@@ -686,9 +682,12 @@ def tick(w, a, spawn):
                 run["account"] = w.run_account
             if log is not None:
                 run["log"] = log
-            prev_run, done = rec.get("last_run") or {}, rec.get("settled")
-            if prev_run.get("started") and not (done and done["at"] >= prev_run["started"]):
-                run["unsettled_since"] = prev_run.get("unsettled_since") or prev_run["started"]
+            if getattr(SOURCE, "local_run_timeout", None) and not cfg.get("launcher"):
+                prev_run, done = rec.get("last_run") or {}, rec.get("settled")
+                if (prev_run.get("timed_out") and prev_run.get("started")
+                        and prev_run.get(SOURCE.version_field) == row[SOURCE.version_field]
+                        and not (done and done["at"] >= prev_run["started"])):
+                    run["unsettled_since"] = prev_run.get("unsettled_since") or prev_run["started"]
             rec["last_run"] = run
             started_urls.append(k)
             accounting.append(f"{k}: started a run ({reason})")
@@ -1206,35 +1205,40 @@ def _writable_roots_from_table(data):
     return None
 
 
+def _has_project_codex_config(run_dir):
+    if not run_dir:
+        return False
+    try:
+        base = Path(run_dir).resolve()
+    except OSError:
+        return True
+    return any((parent / ".codex" / "config.toml").exists() for parent in (base, *base.parents))
+
+
 def codex_filtered_writable_roots(env, run_dir=None):
-    """Return workspace-write writable_roots with existing FIFOs omitted, or None if unchanged."""
+    """Return default user-config writable_roots with existing FIFOs omitted, or None to skip override.
+
+    Skips whenever Python < 3.11 (no tomllib), or a managed, profile, or project config could
+    override sandbox_workspace_write.writable_roots, so no untrusted or layered config is guessed.
+    """
+    if sys.version_info < (3, 11):
+        return None
     codex_home = Path(env.get("CODEX_HOME") or "~/.codex").expanduser()
-    roots = None
-    profile = None
-    system_cfg = _read_toml(Path("/etc/codex/config.toml"))
-    if system_cfg is not None:
-        if isinstance(system_cfg.get("profile"), str) and system_cfg["profile"]:
-            profile = system_cfg["profile"]
-        if (found := _writable_roots_from_table(system_cfg)) is not None:
-            roots = found
+    managed_paths = (
+        Path("/etc/codex/config.toml"),
+        Path("/etc/codex/managed_config.toml"),
+        codex_home / "managed_config.toml",
+    )
+    if any(p.exists() for p in managed_paths):
+        return None
+    if _has_project_codex_config(run_dir):
+        return None
     user_cfg = _read_toml(codex_home / "config.toml")
-    if user_cfg is not None:
-        if isinstance(user_cfg.get("profile"), str) and user_cfg["profile"]:
-            profile = user_cfg["profile"]
-        if (found := _writable_roots_from_table(user_cfg)) is not None:
-            roots = found
-    if profile:
-        if isinstance(user_cfg, dict):
-            profiles = user_cfg.get("profiles")
-            if isinstance(profiles, dict) and (found := _writable_roots_from_table(profiles.get(profile))) is not None:
-                roots = found
-        profile_cfg = _read_toml(codex_home / f"{profile}.config.toml")
-        if (found := _writable_roots_from_table(profile_cfg)) is not None:
-            roots = found
-    if run_dir:
-        project_cfg = _read_toml(Path(run_dir) / ".codex" / "config.toml")
-        if (found := _writable_roots_from_table(project_cfg)) is not None:
-            roots = found
+    if user_cfg is None:
+        return None
+    if isinstance(user_cfg.get("profile"), str) and user_cfg["profile"]:
+        return None
+    roots = _writable_roots_from_table(user_cfg)
     if roots is None:
         return None
     filtered = [r for r in roots if not _is_existing_fifo(r, run_dir)]
