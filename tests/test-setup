@@ -27,6 +27,11 @@ for skill in "$root"/*/SKILL.md; do
     [ -f "$HOME/$rt/skills/$name/SKILL.md" ] || fail "$name not synced into $rt"
   done
 done
+for ref in polling-fallback.md waiter-details.md; do
+  for rt in .claude .codex .zcode .gemini/config; do
+    [ -f "$HOME/$rt/skills/babysit-pr/references/$ref" ] || fail "babysit-pr/references/$ref not synced into $rt"
+  done
+done
 # opencode discovers ~/.claude/skills, so it gets no separate copy to drift from.
 [ ! -e "$HOME/.opencode/skills" ] || fail "setup created a separate opencode skills dir"
 check_tools "default"
