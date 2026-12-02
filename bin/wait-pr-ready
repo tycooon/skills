@@ -2238,9 +2238,9 @@ def main(argv=None, now=time.time, sleep=time.sleep):
         if not args.merge_rfc and RFC_TITLE.search(pr.get("title") or ""):
             return refused("it is titled [RFC]; only the owner merges it")
         no_ci = gates["no_ci"]
-        if args.no_ci:
-            no_ci = not has_checks(pr)
-        elif no_ci and proof_key(pr, head) != no_ci_key:
+        if has_checks(pr):
+            no_ci = False
+        elif not args.no_ci and no_ci and proof_key(pr, head) != no_ci_key:
             no_ci = without_checks(pr, head)
         ready, reasons = evaluate(
             pr, no_ci=no_ci, reviewers=gates["reviewers"],
@@ -2255,9 +2255,11 @@ def main(argv=None, now=time.time, sleep=time.sleep):
                     for r in reasons
                 ]
             return refused("not ready on the recheck: " + "; ".join(reasons))
-        running, runs_failed, _ = host["head_runs"](head)
+        running, runs_failed, oldest = host["head_runs"](head)
         if running or runs_failed:
             return refused("CI still active or not green: " + ", ".join(sorted(set(running + runs_failed))[:5]))
+        if not args.no_ci and no_ci and oldest is not None and now() - oldest < RUN_SETTLE:
+            return refused(f"runs for this head are under {RUN_SETTLE // 60} min old; another workflow may still start")
         try:
             merged = host["merge"](head, args.merge_method)
         except subprocess.SubprocessError as e:

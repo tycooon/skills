@@ -2981,6 +2981,85 @@ class WorkflowTriggerProof(unittest.TestCase):
         self.assertEqual(len(mf.merge_calls), 1)
         self.assertEqual(waits, [])
 
+    def test_merge_recheck_drops_cached_exemption_when_external_status_appears(self):
+        branch_wf = {"ci.yml": "on:\n  pull_request:\n    branches: ['release/**']\n"}
+        merged = ready_pr(state="MERGED", mergeCommit={"oid": "9" * 40})
+        unchecked = self.unchecked_pr(base="master")
+
+        def with_status(state):
+            pr = self.unchecked_pr(base="master")
+            pr["commits"]["nodes"][0]["commit"]["statusCheckRollup"] = {
+                "contexts": {"nodes": [{"__typename": "StatusContext", "context": "ext-ci", "state": state, "createdAt": "2026-10-15T10:11:00Z"}]},
+            }
+            return pr
+
+        failed_status = with_status("FAILURE")
+        pending_status = with_status("PENDING")
+
+        # 1. Automatic branch exemption + failed external status on merge recheck (0 Actions runs) -> exit 17, 0 merges.
+        mf = MergeFake()
+        code, out, _, _, _ = self.run_with_gh(
+            [unchecked] * 7 + [failed_status],
+            branch_wf, [{"filename": "src/app.py"}],
+            args=["--merge"],
+            head_runs=[([], [], None), ([], [], None)],
+            merge_fake=mf,
+        )
+        self.assertEqual(code, 17, out)
+        self.assertIn("checks not green: ext-ci=FAILURE", out)
+        self.assertEqual(mf.merge_calls, [])
+
+        # 2. Automatic branch exemption + pending external status on merge recheck (0 Actions runs) -> exit 17, 0 merges.
+        mf = MergeFake()
+        code, out, _, _, _ = self.run_with_gh(
+            [unchecked] * 7 + [pending_status],
+            branch_wf, [{"filename": "src/app.py"}],
+            args=["--merge"],
+            head_runs=[([], [], None), ([], [], None)],
+            merge_fake=mf,
+        )
+        self.assertEqual(code, 17, out)
+        self.assertIn("checks not green: ext-ci=PENDING", out)
+        self.assertEqual(mf.merge_calls, [])
+
+        # 3. --no-ci + failed external status on merge recheck (0 Actions runs) -> exit 17, 0 merges.
+        mf = MergeFake()
+        code, out, _, _, _ = self.run_with_gh(
+            [unchecked, failed_status],
+            branch_wf, [{"filename": "src/app.py"}],
+            args=["--merge", "--no-ci"],
+            head_runs=[([], [], None), ([], [], None)],
+            merge_fake=mf,
+        )
+        self.assertEqual(code, 17, out)
+        self.assertIn("checks not green: ext-ci=FAILURE", out)
+        self.assertEqual(mf.merge_calls, [])
+
+        # 4. --no-ci + pending external status on merge recheck (0 Actions runs) -> exit 17, 0 merges.
+        mf = MergeFake()
+        code, out, _, _, _ = self.run_with_gh(
+            [unchecked, pending_status],
+            branch_wf, [{"filename": "src/app.py"}],
+            args=["--merge", "--no-ci"],
+            head_runs=[([], [], None), ([], [], None)],
+            merge_fake=mf,
+        )
+        self.assertEqual(code, 17, out)
+        self.assertIn("checks not green: ext-ci=PENDING", out)
+        self.assertEqual(mf.merge_calls, [])
+
+        # 5. Automatic branch exemption + no check appears on merge recheck (0 Actions runs) -> merges (exit 10).
+        mf = MergeFake()
+        code, out, _, _, _ = self.run_with_gh(
+            [unchecked] * 7 + [unchecked, merged],
+            branch_wf, [{"filename": "src/app.py"}],
+            args=["--merge"],
+            head_runs=[([], [], None), ([], [], None)],
+            merge_fake=mf,
+        )
+        self.assertEqual(code, 10, out)
+        self.assertEqual(len(mf.merge_calls), 1)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=1)
