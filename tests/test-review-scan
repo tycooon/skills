@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Tests for bin/review-scan. Run: tests/test-review-scan"""
 
+import argparse
 import contextlib
 import importlib.machinery
 import importlib.util
@@ -2201,7 +2202,7 @@ class CodexRunner(Base):
         self.assertEqual(log, f"runs/{w.slug(PR1)}/20261023T120000Z.jsonl")
         self.assertEqual((w.runs / w.slug(PR1) / "20261023T120000Z.brief.md").read_text(), "codex brief")
         self.assertTrue((w.dir / log).exists())
-        self.assertEqual((w.runs / f"{w.slug(PR1)}.pid").read_text(), "4242 start")
+        self.assertEqual((w.runs / f"{w.slug(PR1)}.pid").read_text(), f"4242 start\n{PR1}\n")
 
     def test_logged_out_and_missing_codex_fail_and_notify(self):
         self.switch()
@@ -2280,7 +2281,7 @@ class RunHistory(Base):
                     for argv, log in zip(self.commands[-2:], (first, second)):
                         self.assertEqual(argv[argv.index("-o") + 1],
                                          str((self.w.dir / log).with_suffix(".last.md")))
-                self.assertEqual((self.w.runs / f"{self.w.slug(url)}.pid").read_text(), "4242 start")
+                    self.assertEqual((self.w.runs / f"{self.w.slug(url)}.pid").read_text(), f"4242 start\n{url}\n")
 
     def test_any_existing_artifact_reserves_its_stem(self):
         self.run_dir.mkdir()
@@ -2438,7 +2439,7 @@ class LocalRunTimeoutAndBackoff(Base):
                                 stdout=rs.subprocess.DEVNULL, stderr=rs.subprocess.DEVNULL)
         self.addCleanup(self._cleanup_proc, p)
         pid_start = (rs.proc_start(p.pid) or "").strip()
-        pidfile.write_text(f"{p.pid} {pid_start}")
+        pidfile.write_text(f"{p.pid} {pid_start}\n{url}\n")
         return p, pid_start, pidfile, log_path
 
     def _cleanup_proc(self, p):
@@ -2817,8 +2818,16 @@ class LocalRunTimeoutAndBackoff(Base):
                     pidfile.write_text("4242 live")
                 w.save()
                 self.spawned.clear()
+                group_alive = stopping
+
+                def list_target(spec):
+                    nonlocal group_alive
+                    group_alive = False
+                    return self.listing[spec]
+
                 with patch.object(rs.engine, "proc_start", return_value=None if stopping else "live"), \
-                     patch.object(rs.engine, "pgid_alive", side_effect=lambda pgid: pgid == 4242), \
+                     patch.object(rs.engine, "pgid_alive", side_effect=lambda pgid: pgid == 4242 and group_alive), \
+                     patch.object(rs, "list_target", side_effect=list_target), \
                      patch.object(rs.os, "waitpid", side_effect=ChildProcessError), \
                      patch.object(rs.engine, "stop_local_run", side_effect=AssertionError("must not signal owner")):
                     self.assertFalse(w.running(historical))
@@ -2848,6 +2857,31 @@ class LocalRunTimeoutAndBackoff(Base):
         self.assertEqual([url for url, _ in self.spawned], [first, PR1])
         self.assertIn("waiting for the shared run path", out)
         self.assertEqual(self.prs()[second], {"queued_at": rs.iso(self.now)})
+
+    def test_owned_pidfile_does_not_count_or_reset_age_for_never_launched_pr(self):
+        owner, waiting = self.COLLIDING_PRS
+        self.cli("init", self.watch, "--target", "acme/tools-api", "--target", "acme-tools/api",
+                 "--target", "acme/app", "--own", "review-bot", "--max-parallel", "2")
+        self.listing.update({"acme/tools-api": [row(owner)], "acme-tools/api": [row(waiting)],
+                             "acme/app": [row(PR1)]})
+        w = rs.Watch(self.watch).load()
+        queued_at = "2026-10-23T11:10:00Z"
+        w.prs[waiting] = {"queued_at": queued_at}
+        w.save()
+        with patch.object(rs.engine, "proc_start", return_value="owner-start"):
+            with patch.object(rs.subprocess, "Popen", return_value=argparse.Namespace(pid=4242)), \
+                 patch.object(rs.shutil, "which", return_value="/bin/claude"), \
+                 patch.object(rs.engine, "claude_logged_in", return_value=True):
+                self.assertEqual(self.cli("tick", self.watch, "--only", owner, spawn=rs.spawn_run)[0], 0)
+            w.load()
+            self.assertTrue(w.running(owner))
+            self.assertFalse(w.running(waiting))
+            self.assertEqual(w.active_run_count(), 1)
+            code, out = self.cli("tick", self.watch)
+        self.assertEqual(code, 0)
+        self.assertEqual([url for url, _ in self.spawned], [PR1])
+        self.assertIn("waiting for the shared run path", out)
+        self.assertEqual(self.prs()[waiting], {"queued_at": queued_at})
 
     def test_wrapper_exit_with_surviving_group_reserves_slot_then_finalizes_when_group_exits(self):
         self.cli("init", self.watch, "--target", "acme/app", "--own", "review-bot",
@@ -2896,19 +2930,29 @@ class LocalRunTimeoutAndBackoff(Base):
             self.assertIn("slot remains occupied", out)
             self.assertEqual(self.spawned, [])
             state = self.prs()
-            self.assertEqual(state[PR1]["timeout_stopping"]["pgid"], 4242)
+            marker = state[PR1]["timeout_stopping"]
+            self.assertEqual((marker["pgid"], marker["pid_start"], marker["run_key"]),
+                             (4242, "start4242", PR1))
             self.assertNotIn("timeout_retry", state[PR1])
 
-            # Tick 2 while group still alive: does NOT re-signal pgid, keeps slot reserved, defers PR1 and PR2.
+            # Tick 2 sees the group alive at enforcement, but it exits while the forge listing is in progress.
+            def list_after_group_exit(spec):
+                group_alive[0] = False
+                return self.listing[spec]
+
             killpg_calls.clear()
             self.advance(minutes=1)
-            code, out = self.cli("tick", self.watch)
+            with patch.object(rs, "list_target", side_effect=list_after_group_exit):
+                code, out = self.cli("tick", self.watch)
             self.assertEqual(code, 0)
             self.assertEqual(killpg_calls, [])
             self.assertIn("still has process group 4242 alive", out)
             self.assertIn(f"{PR1}: owed (never reviewed by this watch), run still in flight", out)
             self.assertIn(f"{PR2}: owed (never reviewed by this watch), waiting for a free slot", out)
             self.assertEqual(self.spawned, [])
+            self.assertEqual(w.load().active_run_count(), 1)
+            self.assertIn("timeout_stopping", w.prs[PR1])
+            self.assertNotIn("timeout_retry", w.prs[PR1])
 
             # Dry-run and paused keep slot reserved without mutating state or signaling.
             code, out = self.cli("tick", self.watch, "--dry-run")
@@ -2921,8 +2965,7 @@ class LocalRunTimeoutAndBackoff(Base):
             self.assertEqual(killpg_calls, [])
             self.cli("resume", self.watch)
 
-            # Tick 3: group finally disappears -> timeout + backoff recorded, pidfile cleaned, slot freed for PR2.
-            group_alive[0] = False
+            # Tick 3 finalizes the timeout before releasing the slot.
             self.advance(minutes=1)
             code, out = self.cli("tick", self.watch)
             self.assertEqual(code, 0)
@@ -2945,6 +2988,26 @@ class LocalRunTimeoutAndBackoff(Base):
             code, _ = self.cli("tick", self.watch)
             self.assertEqual(code, 0)
             self.assertEqual([u for u, _ in self.spawned], [PR1])
+
+    def test_finished_stopping_marker_cannot_finalize_a_replacement_attempt(self):
+        w = rs.Watch(self.watch).load()
+        pidfile = w.runs / f"{w.slug(PR1)}.pid"
+        started = rs.iso(self.now)
+        replacement = {"started": started, "pid": 4242, "pid_start": "replacement", "head": B}
+        w.prs[PR1] = {"last_run": replacement, "timeout_stopping": {
+            "pgid": 4242, "started": started, "pid_start": "original", "run_key": PR1, "signal": "SIGKILL",
+        }}
+        w.save()
+        pidfile.write_text(f"4242 replacement\n{PR1}\n")
+        with patch.object(rs.engine, "proc_start", return_value="replacement"), \
+             patch.object(rs.engine, "pgid_alive", return_value=False), \
+             patch.object(rs.os, "waitpid", side_effect=ChildProcessError), \
+             patch.object(rs.engine, "stop_local_run", side_effect=AssertionError("must not signal replacement")):
+            self.assertEqual(self.cli("tick", self.watch, "--only", PR1)[0], 0)
+            self.assertTrue(w.load().running(PR1))
+        self.assertEqual(self.spawned, [])
+        self.assertEqual(self.prs()[PR1], {"last_run": replacement})
+        self.assertEqual(pidfile.read_text(), f"4242 replacement\n{PR1}\n")
 
     def test_settled_run_with_surviving_group_preserves_settlement_when_group_exits(self):
         self.cli("init", self.watch, "--target", "acme/app", "--own", "review-bot",
@@ -2973,6 +3036,10 @@ class LocalRunTimeoutAndBackoff(Base):
             code, _ = self.cli("tick", self.watch)
             self.assertEqual(code, 0)
             self.assertEqual(self.spawned, [])
+            w.load()
+            marker = w.prs[PR1]["timeout_stopping"]
+            del marker["pid_start"], marker["run_key"]  # pre-upgrade marker
+            w.save()
             group_alive[0] = False
             self.advance(minutes=1)
             code, out = self.cli("tick", self.watch)

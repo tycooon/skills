@@ -198,20 +198,21 @@ def proc_start(pid):
 
 
 def read_pidfile(pidfile):
-    """Return (pid, start) from a run's pidfile, or (None, None) if missing or invalid."""
+    """Read the PID and start time, followed by the optional review URL."""
     try:
-        pid, start = pidfile.read_text().split(" ", 1)
+        first, _, owner = pidfile.read_text().partition("\n")
+        pid, start = first.split(" ", 1)
         pid = int(pid)
         start = start.strip()
     except (FileNotFoundError, ValueError, OSError):
-        return None, None
-    return (pid, start) if start else (None, None)
+        return None, None, None
+    return (pid, start, owner.strip() or None) if start else (None, None, None)
 
 
 def our_pid(pidfile):
     """The pid in a run's pidfile while that same process is alive, else None. The pidfile
     holds the start time too, so a pid the system has since reused for something else fails."""
-    pid, start = read_pidfile(pidfile)
+    pid, start, _ = read_pidfile(pidfile)
     if pid is None:
         return None
     return pid if proc_start(pid) == start else None
@@ -245,15 +246,15 @@ def _local_run_alive(pidfile, pid):
     return our_pid(pidfile) == pid or pgid_alive(pid)
 
 
-def _run_owns_pidfile(run, pidfile):
+def _run_owns_pidfile(key, run, pidfile):
     """Return pid if run's stored local attempt identity matches pidfile and is still alive."""
     expected_pid = run.get("pid")
     expected_start = run.get("pid_start")
     if (not isinstance(expected_pid, int) or isinstance(expected_pid, bool)
             or not isinstance(expected_start, str) or not expected_start):
         return None
-    file_pid, file_start = read_pidfile(pidfile)
-    if file_pid != expected_pid or file_start != expected_start:
+    file_pid, file_start, owner = read_pidfile(pidfile)
+    if (file_pid, file_start) != (expected_pid, expected_start) or owner not in (None, key):
         return None
     return expected_pid if our_pid(pidfile) == expected_pid else None
 
@@ -264,7 +265,7 @@ def stop_local_run(pidfile, pid, expected_start=None):
     Returns ('already_exited', None), ('stopped', 'SIGTERM'|'SIGKILL'),
     ('stopping', detail) when the verified group survived stop signals, or ('refused', detail).
     """
-    if expected_start is not None and read_pidfile(pidfile) != (pid, expected_start):
+    if expected_start is not None and read_pidfile(pidfile)[:2] != (pid, expected_start):
         return "already_exited", None
     if our_pid(pidfile) != pid:
         return "already_exited", None
@@ -308,7 +309,8 @@ def stop_local_run(pidfile, pid, expected_start=None):
 def _finalize_stopped_local_run(w, key, rec, run, pidfile, pid, stop_signal, now, timeout, version_field, notes):
     """Finalize a stopped timed-out local run, preserving settlement or recording timeout/backoff."""
     expected_pid, expected_start = run.get("pid"), run.get("pid_start")
-    if expected_pid and expected_start and read_pidfile(pidfile) == (expected_pid, expected_start):
+    file_pid, file_start, owner = read_pidfile(pidfile)
+    if expected_pid and expected_start and (file_pid, file_start) == (expected_pid, expected_start) and owner in (None, key):
         with contextlib.suppress(OSError):
             pidfile.unlink()
     started = run.get("started")
@@ -362,7 +364,8 @@ def enforce_local_timeouts(w, now):
         stopping = rec.get("timeout_stopping")
         if isinstance(stopping, dict):
             pgid = stopping.get("pgid")
-            if isinstance(pgid, int) and not isinstance(pgid, bool):
+            valid_pgid = isinstance(pgid, int) and not isinstance(pgid, bool) and pgid > 0
+            if valid_pgid:
                 with contextlib.suppress(ChildProcessError):
                     os.waitpid(pgid, os.WNOHANG)
                 if pgid_alive(pgid):
@@ -373,6 +376,12 @@ def enforce_local_timeouts(w, now):
                     continue
             rec.pop("timeout_stopping", None)
             changed = True
+            # Older markers have only the group ID and logical start to match against.
+            pid_start = run.get("pid_start")
+            if (not valid_pgid or not started or not pid_start or pgid != run.get("pid")
+                    or stopping.get("started") != started or stopping.get("run_key", run_key) != run_key
+                    or stopping.get("pid_start", pid_start) != pid_start):
+                continue
             _finalize_stopped_local_run(
                 w, key, rec, run, pidfile, pgid, stopping.get("signal", "SIGKILL"),
                 now, timeout, version_field, notes,
@@ -388,7 +397,7 @@ def enforce_local_timeouts(w, now):
             continue
         if elapsed < timeout:
             continue
-        pid = _run_owns_pidfile(run, pidfile)
+        pid = _run_owns_pidfile(key, run, pidfile)
         if pid is None:
             continue
         outcome, detail = stop_local_run(pidfile, pid, run.get("pid_start"))
@@ -399,6 +408,8 @@ def enforce_local_timeouts(w, now):
                 "pgid": pid,
                 "since": iso(now),
                 "started": started,
+                "pid_start": run["pid_start"],
+                "run_key": run_key,
                 "signal": "SIGKILL",
             }
             changed = True
@@ -475,35 +486,34 @@ class Watch:
             return slug[:100] + "-" + hashlib.sha256(url.encode()).hexdigest()[:16]
         return slug
 
-    def stopping_alive(self, rec):
-        stopping = (rec or {}).get("timeout_stopping")
-        if not isinstance(stopping, dict):
-            return False
-        pgid = stopping.get("pgid")
-        return isinstance(pgid, int) and not isinstance(pgid, bool) and pgid_alive(pgid)
+    def stopping_runs(self):
+        # Only timeout enforcement can release a stopping reservation and record the outcome.
+        for key, rec in self.prs.items():
+            if key.startswith("_") or not isinstance(rec, dict):
+                continue
+            stopping = rec.get("timeout_stopping")
+            if isinstance(stopping, dict):
+                run_key = stopping.get("run_key", (rec.get("last_run") or {}).get("run_key", key))
+                yield key, self.slug(run_key)
 
     def running(self, url):
         rec = self.prs.get(url, {})
-        if self.stopping_alive(rec):
+        if isinstance(rec.get("timeout_stopping"), dict):
             return True
         run = rec.get("last_run") or {}
         key = run.get("run_key", url)
         pidfile = self.runs / f"{self.slug(key)}.pid"
-        if isinstance(run.get("pid"), int) and not isinstance(run.get("pid"), bool) and run.get("pid_start"):
-            file_pid, file_start = read_pidfile(pidfile)
-            if file_pid is not None and (file_pid != run["pid"] or file_start != run["pid_start"]):
-                return False
+        file_pid, file_start, owner = read_pidfile(pidfile)
+        if owner not in (None, url):
+            return False
+        if (file_pid is not None and isinstance(run.get("pid"), int) and not isinstance(run.get("pid"), bool)
+                and run.get("pid_start") and (file_pid, file_start) != (run["pid"], run["pid_start"])):
+            return False
         return self.run_alive(pidfile)
 
     def active_run_count(self):
         alive_slugs = {f.stem for f in self.run_files() if self.run_alive(f)}
-        extra = sum(
-            1 for k, r in self.prs.items()
-            if not k.startswith("_") and isinstance(r, dict)
-            and self.stopping_alive(r)
-            and self.slug((r.get("last_run") or {}).get("run_key", k)) not in alive_slugs
-        )
-        return len(alive_slugs) + extra
+        return len(alive_slugs.union(slug for _, slug in self.stopping_runs()))
 
     def run_files(self):
         yield from self.runs.glob("*.pid")
@@ -779,12 +789,10 @@ def tick(w, a, spawn):
                     continue
                 if not any(SOURCE.covers(spec, key) for spec in failed):
                     rec.pop("queued_at", None)
+    stopping_runs = dict(w.stopping_runs())
     if SOURCE.listed_slots_only:
         in_flight = sum(w.running(key) for key in listed)
-        in_flight += sum(
-            1 for k, r in w.prs.items()
-            if not k.startswith("_") and isinstance(r, dict) and k not in listed and w.stopping_alive(r)
-        )
+        in_flight += sum(key not in listed for key in stopping_runs)
     else:
         in_flight = w.active_run_count()
     run_problem = failed_runs_problem(w)
@@ -793,13 +801,7 @@ def tick(w, a, spawn):
     blocked = {}
     size = cfg.get("max_items_per_run", 1)
     local_reviews = not (cfg.get("source_cmd") or cfg.get("launcher"))
-    reserved_slugs = set()
-    if local_reviews:
-        reserved_slugs = {
-            w.slug((rec.get("last_run") or {}).get("run_key", key))
-            for key, rec in w.prs.items()
-            if not key.startswith("_") and isinstance(rec, dict) and w.stopping_alive(rec)
-        }
+    reserved_slugs = set(stopping_runs.values()) if local_reviews else set()
     for offset in range(0, len(owed), size):
         batch = owed[offset:offset + size]
         if account_wait:
@@ -1538,7 +1540,8 @@ def spawn_run(w, url, brief, model=None):
         raise
     if not launcher:
         start = (proc_start(p.pid) or "").strip()
-        pidfile.write_text(f"{p.pid} {start}")
+        owner = "" if cfg.get("source_cmd") else f"\n{url}\n"
+        pidfile.write_text(f"{p.pid} {start}{owner}")
         w.last_local_spawn = {"pid": p.pid, "pid_start": start, "spawned_at": iso(now_utc())}
     prune_runs(directory)
     return str(log_path.relative_to(w.dir))
