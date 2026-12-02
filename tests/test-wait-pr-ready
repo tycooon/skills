@@ -2216,7 +2216,7 @@ class WorkflowTriggerProof(unittest.TestCase):
         )
 
     def run_with_gh(self, prs, workflow_files, pr_files, *, args=(), runs=0, status_hint=None,
-                    actions_health=_SAME_AS_HEAD, workflow_states=None, merge_fake=None,
+                    workflow_states=None, merge_fake=None,
                     base_workflow_files=_SAME_AS_HEAD, ref_workflow_files=None,
                     extra_entries=(), workflow_count=None, recent_checks=0):
         fake = FakeGh([], workflow_files=workflow_files, base_workflow_files=base_workflow_files,
@@ -2241,7 +2241,7 @@ class WorkflowTriggerProof(unittest.TestCase):
             return fake(cmd, stdin)
 
         originals = (w.read_pr, w.workflow_count, w.recent_checks, w.workflow_runs, w.head_runs,
-                     w.gh, w.github_actions_status, w.github_actions_component_status)
+                     w.gh, w.github_actions_status)
         w.read_pr = read_pr
         if workflow_count is not None:
             w.workflow_count = lambda *_: workflow_count
@@ -2252,16 +2252,12 @@ class WorkflowTriggerProof(unittest.TestCase):
         w.head_runs = lambda *_: ([], [], w.ts("2026-10-15T09:00:00Z"))
         w.gh = gh_dispatch
         w.github_actions_status = status_hint if callable(status_hint) else (lambda: status_hint)
-        if actions_health is not _SAME_AS_HEAD:
-            w.github_actions_component_status = actions_health if callable(actions_health) else (lambda: actions_health)
-        elif status_hint is not w.github_actions_status:
-            w.github_actions_component_status = lambda: "operational"
         try:
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(stderr):
                 code = w.main([URL, *args], now=lambda: clock[0], sleep=sleep)
         finally:
             (w.read_pr, w.workflow_count, w.recent_checks, w.workflow_runs, w.head_runs,
-             w.gh, w.github_actions_status, w.github_actions_component_status) = originals
+             w.gh, w.github_actions_status) = originals
         return code, out.getvalue(), stderr.getvalue(), waits, fake
 
     def test_unfiltered_pull_request_waits_then_exits_19_and_never_merges(self):
@@ -2287,7 +2283,7 @@ class WorkflowTriggerProof(unittest.TestCase):
             [self.unchecked_pr()] * 20, {"ci.yml": wf}, [{"filename": "docs/guide.md"}],
         )
         self.assertEqual(code, 0, out)
-        self.assertIn("no CI for this head: no workflow's triggers match it (1 workflow read)", out)
+        self.assertIn("no CI for this head: no workflow's triggers match it (path-only exemption; 1 workflow read)", out)
         self.assertGreaterEqual(sum(waits), w.CI_SETTLE)
         self.assertLess(sum(waits), w.CI_MISSING_LIMIT)
 
@@ -2807,72 +2803,87 @@ class WorkflowTriggerProof(unittest.TestCase):
         self.assertIn("merge refused:", out)
         self.assertEqual(merged3.merge_calls, [])
 
-    def test_path_only_exemption_under_merge_checks_actions_health(self):
+    def test_path_only_exemption_under_merge(self):
         path_wf = {"ci.yml": "on:\n  pull_request:\n    paths: ['src/**']\n"}
         branch_wf = {"ci.yml": "on:\n  pull_request:\n    branches: ['release/**']\n"}
         merged_pr = ready_pr(state="MERGED", mergeCommit={"oid": "9" * 40})
 
-        # 1. Path-only proof + --merge + operational -> merges (exit 10).
+        # 1. Path-only proof + --merge -> exits 19 straight away at CI_SETTLE, never merges.
         mf = MergeFake()
-        health_calls = [0]
-        def operational():
-            health_calls[0] += 1
-            return "operational"
-        code, out, _, _, _ = self.run_with_gh(
-            [self.unchecked_pr()] * 7 + [self.unchecked_pr(), merged_pr],
+        code, out, _, waits, _ = self.run_with_gh(
+            [self.unchecked_pr()] * 30,
             path_wf, [{"filename": "docs/guide.md"}],
-            args=["--merge"], merge_fake=mf, actions_health=operational,
+            args=["--merge"], merge_fake=mf,
+        )
+        self.assertEqual(code, 19, out)
+        self.assertIn(
+            "no workflow run, and the head is exempt only because its files match no path filter; check by hand and re-arm with --no-ci",
+            out,
+        )
+        self.assertGreaterEqual(sum(waits), w.CI_SETTLE)
+        self.assertLess(sum(waits), w.CI_MISSING_LIMIT)
+        self.assertEqual(mf.merge_calls, [])
+
+        # 2. Path-only proof + --merge --no-ci -> merges immediately (exit 10).
+        mf = MergeFake()
+        code, out, _, waits, _ = self.run_with_gh(
+            [self.unchecked_pr(), self.unchecked_pr(), merged_pr],
+            path_wf, [{"filename": "docs/guide.md"}],
+            args=["--merge", "--no-ci"], merge_fake=mf,
         )
         self.assertEqual(code, 10, out)
         self.assertEqual(len(mf.merge_calls), 1)
-        self.assertEqual(health_calls[0], 1)
+        self.assertEqual(waits, [])
 
-        # 2. Path-only proof + --merge + degraded -> waits then exits 19, never merges.
-        mf = MergeFake()
-        code, out, _, _, _ = self.run_with_gh(
-            [self.unchecked_pr()] * 30,
+        # 3. Path-only plain wait (no --merge) -> exits 0 after CI_SETTLE, naming path-only.
+        code, out, _, waits, _ = self.run_with_gh(
+            [self.unchecked_pr()] * 20,
             path_wf, [{"filename": "docs/guide.md"}],
-            args=["--merge"], merge_fake=mf, actions_health="degraded_performance",
         )
-        self.assertEqual(code, 19, out)
-        self.assertIn("operational GitHub Actions (status: degraded_performance)", out)
-        self.assertEqual(mf.merge_calls, [])
+        self.assertEqual(code, 0, out)
+        self.assertIn("path-only", out)
+        self.assertGreaterEqual(sum(waits), w.CI_SETTLE)
+        self.assertLess(sum(waits), w.CI_MISSING_LIMIT)
 
-        # 3. Path-only proof + --merge + status read fails (None) -> waits then exits 19, never merges.
+        # 4. Branch-exclusion proof + --merge -> merges (exit 10).
         mf = MergeFake()
-        code, out, _, _, _ = self.run_with_gh(
-            [self.unchecked_pr()] * 30,
-            path_wf, [{"filename": "docs/guide.md"}],
-            args=["--merge"], merge_fake=mf, actions_health=None,
-        )
-        self.assertEqual(code, 19, out)
-        self.assertIn("operational GitHub Actions (status: unreadable)", out)
-        self.assertEqual(mf.merge_calls, [])
-
-        # 4. Branch-exclusion proof + --merge + degraded -> merges without reading status.
-        mf = MergeFake()
-        health_calls = [0]
-        def degraded():
-            health_calls[0] += 1
-            return "degraded_performance"
         code, out, _, _, _ = self.run_with_gh(
             [self.unchecked_pr(base="master")] * 7 + [self.unchecked_pr(base="master"), merged_pr],
             branch_wf, [{"filename": "src/app.py"}],
-            args=["--merge"], merge_fake=mf, actions_health=degraded,
+            args=["--merge"], merge_fake=mf,
         )
         self.assertEqual(code, 10, out)
         self.assertEqual(len(mf.merge_calls), 1)
-        self.assertEqual(health_calls[0], 0)
 
-        # 5. Plain wait (no --merge) + path-only proof + degraded -> exits 0 without reading status.
-        health_calls = [0]
+        # 5. --merge recheck: initial proof is non-path (workflow_dispatch), then defaultBranchOid
+        # advances on the recheck to a pull_request_target workflow with path filters (none-trigger-path) ->
+        # recheck refuses the merge (exit 17) and never merges.
+        mf = MergeFake()
+        old_base, old_default, new_default = "1" * 40, "2" * 40, "3" * 40
+        manual_wf = {"ci.yml": "on: workflow_dispatch\n"}
+        target_path_wf = {"ci.yml": "on:\n  pull_request_target:\n    paths: ['src/**']\n"}
+        prs_recheck = [
+            self.unchecked_pr(base="release/1", base_oid=old_base, default_branch="master", default_oid=old_default),
+        ] * 7 + [
+            self.unchecked_pr(base="release/1", base_oid=old_base, default_branch="master", default_oid=new_default),
+        ]
         code, out, _, _, _ = self.run_with_gh(
-            [self.unchecked_pr()] * 20,
-            path_wf, [{"filename": "docs/guide.md"}],
-            actions_health=degraded,
+            prs_recheck,
+            manual_wf,
+            [{"filename": "docs/guide.md"}],
+            ref_workflow_files={
+                HEAD: manual_wf,
+                old_base: manual_wf,
+                old_default: manual_wf,
+                new_default: target_path_wf,
+            },
+            args=["--merge"],
+            merge_fake=mf,
         )
-        self.assertEqual(code, 0, out)
-        self.assertEqual(health_calls[0], 0)
+        self.assertEqual(code, 17, out)
+        self.assertIn("merge refused:", out)
+        self.assertIn("match no path filter", out)
+        self.assertEqual(mf.merge_calls, [])
 
 
 if __name__ == "__main__":

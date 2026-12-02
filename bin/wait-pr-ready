@@ -102,12 +102,12 @@ Options:
                     default-branch SHA rather than head_sha, so a repo whose only
                     matching workflow uses pull_request_target exits 19 and needs
                     --no-ci once verified; under --merge, an exemption that rests
-                    only on a path mismatch also requires GitHub's Actions status
-                    component to read operational, else it keeps waiting and exits
-                    19, while branch/event exclusions and plain waits need no
-                    status read). Otherwise (including external CI with no
-                    workflows, or GitLab) it waits up to CI_MISSING_LIMIT and
-                    exits 19.
+                    only on a path mismatch never merges by itself and exits 19
+                    once CI_SETTLE passes so the caller can verify by hand and
+                    re-arm with --no-ci, while branch/event exclusions still merge
+                    and plain waits still exit 0 naming path-only). Otherwise
+                    (including external CI with no workflows, or GitLab) it waits
+                    up to CI_MISSING_LIMIT and exits 19.
   --reviewer LOGIN  the AI reviewer's account; its reviews count even
                     without an identity line. Repeatable. Given, only listed
                     accounts' verdicts without a role-qualified identity count.
@@ -1383,24 +1383,19 @@ def gh_workflow_triggers(owner, name, number, pr, head):
     return ("none-trigger-path" if used_path_skip else "none-trigger", total_workflows, False)
 
 
-def github_actions_component_status():
-    """Raw status string of GitHub's Actions component, or None if unreadable. Never raises."""
+def github_actions_status():
+    """GitHub Actions component status hint when not operational, else None. Never raises."""
     try:
         with urllib.request.urlopen(GITHUB_STATUS_URL, timeout=5) as resp:
             data = json.loads(resp.read().decode("utf-8"))
         for comp in data.get("components") or []:
             if (comp.get("name") or "").lower() == "actions":
-                return comp.get("status") or None
+                status = comp.get("status")
+                if status and status != "operational":
+                    return f"GitHub Actions status: {status}"
+                return None
     except Exception:
         pass
-    return None
-
-
-def github_actions_status():
-    """GitHub Actions component status hint when not operational, else None. Never raises."""
-    status = github_actions_component_status()
-    if status and status != "operational":
-        return f"GitHub Actions status: {status}"
     return None
 
 
@@ -1676,7 +1671,6 @@ def forge(url, human_reviewers=()):
             "recent_checks": lambda base: recent_checks(owner, name, base),
             "workflow_runs": lambda sha: workflow_runs(owner, name, sha),
             "workflow_triggers": lambda pr, sha: gh_workflow_triggers(owner, name, number, pr, sha),
-            "actions_health": lambda: github_actions_component_status(),
             "status_hint": lambda: github_actions_status(),
             "head_runs": lambda sha: head_runs(owner, name, sha),
             "merge": lambda head, method: gh_merge(url, head, method),
@@ -1694,7 +1688,6 @@ def forge(url, human_reviewers=()):
             "recent_checks": lambda base: gl_recent_checks(host, project, base),
             "workflow_runs": lambda sha: gl_workflow_runs(host, project, iid, sha),
             "workflow_triggers": lambda pr, sha: gl_workflow_triggers(),
-            "actions_health": lambda: "operational",
             "status_hint": lambda: None,
             # The head pipeline's own status covers what Actions runs add on GitHub.
             "head_runs": lambda sha: ([], [], None),
@@ -2198,16 +2191,13 @@ def main(argv=None, now=time.time, sleep=time.sleep):
                 cached = (verdict, detail, now(), retryable)
                 state["triggers"][cache_key] = cached
             verdict, detail = cached[0], cached[1]
+            if verdict == "none-trigger-path" and args.merge:
+                state["ci_missing"] = ("none-trigger-path", detail)
+                return False
             if verdict in ("none-trigger", "none-trigger-path"):
-                if verdict == "none-trigger-path" and args.merge:
-                    health = host["actions_health"]()
-                    if health != "operational":
-                        state["ci_missing"] = (
-                            "unknown",
-                            f"path-filter skip under --merge requires operational GitHub Actions (status: {health or 'unreadable'})",
-                        )
-                        return False
                 unit = "workflow" if detail == 1 else "workflows"
+                if verdict == "none-trigger-path":
+                    return f"no CI for this head: no workflow's triggers match it (path-only exemption; {detail} {unit} read)"
                 return f"no CI for this head: no workflow's triggers match it ({detail} {unit} read)"
             state["ci_missing"] = (verdict, detail)
             return False
@@ -2245,6 +2235,12 @@ def main(argv=None, now=time.time, sleep=time.sleep):
             hunks_between=host["changed_hunks"],
         )
         if not ready:
+            if state.get("ci_missing") and state["ci_missing"][0] == "none-trigger-path":
+                reasons = [
+                    "no workflow run, and the head is exempt only because its files match no path filter"
+                    if r == "no checks reported yet" else r
+                    for r in reasons
+                ]
             return refused("not ready on the recheck: " + "; ".join(reasons))
         if not args.no_ci:
             running, runs_failed, _ = host["head_runs"](head)
@@ -2340,6 +2336,8 @@ def main(argv=None, now=time.time, sleep=time.sleep):
             verdict, detail = state["ci_missing"]
             if verdict == "some-trigger":
                 wait_msg = f"no workflow run yet for a head that {', '.join(detail)} should run on"
+            elif verdict == "none-trigger-path":
+                wait_msg = "no workflow run, and the head is exempt only because its files match no path filter"
             else:
                 wait_msg = f"no workflow run yet for a head whose workflows could not be read ({detail})"
             reasons = [wait_msg if r == "no checks reported yet" else r for r in reasons]
@@ -2385,17 +2383,20 @@ def main(argv=None, now=time.time, sleep=time.sleep):
         reasons += abandoned
         if failures and mark > args.after:
             return (16, f"ci failed: {args.url} at {head}: " + "; ".join(reasons) + f"; activity {iso(mark)}"), mark
-        if state.get("ci_missing") and now() - state["seen_at"][(head, pr["baseRefName"])] >= CI_MISSING_LIMIT:
+        if state.get("ci_missing"):
             verdict, detail = state["ci_missing"]
-            mins = CI_MISSING_LIMIT // 60
-            if verdict == "some-trigger":
-                why = f"no workflow run after {mins} min although {', '.join(detail)} should run on it"
-            else:
-                why = f"no workflow run after {mins} min and workflows could not be proven to skip it: {detail}"
-            hint = host["status_hint"]()
-            if hint:
-                why += f" ({hint})"
-            return (19, f"ci missing: {args.url} at {head}: {why}; activity {iso(mark)}"), mark
+            if verdict == "none-trigger-path" or now() - state["seen_at"][(head, pr["baseRefName"])] >= CI_MISSING_LIMIT:
+                mins = CI_MISSING_LIMIT // 60
+                if verdict == "none-trigger-path":
+                    why = "no workflow run, and the head is exempt only because its files match no path filter; check by hand and re-arm with --no-ci"
+                elif verdict == "some-trigger":
+                    why = f"no workflow run after {mins} min although {', '.join(detail)} should run on it"
+                else:
+                    why = f"no workflow run after {mins} min and workflows could not be proven to skip it: {detail}"
+                hint = host["status_hint"]()
+                if hint:
+                    why += f" ({hint})"
+                return (19, f"ci missing: {args.url} at {head}: {why}; activity {iso(mark)}"), mark
         return (None, "; ".join(reasons)), mark
 
     mark, step, failures, waiting = 0.0, 0, 0, "nothing read yet"
