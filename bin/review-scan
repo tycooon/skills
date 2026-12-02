@@ -537,7 +537,8 @@ def build_brief(w, r, rec, reason, siblings, now):
         if settled.get("weighed"):
             lines.append(f"- Threads weighed and left silent at that head: {', '.join(settled['weighed'])}.")
     if prev and prev.get("started") and not (settled and settled["at"] >= prev["started"]):
-        lines.append(f"- An earlier run started {prev['started']} for head `{prev['head'][:12]}` and never settled: before posting,")
+        since = (prev.get("unsettled_since") if prev.get("head") == r["head"] else None) or prev["started"]
+        lines.append(f"- An earlier run started {since} for head `{prev['head'][:12]}` and never settled: before posting,")
         lines.append("  check what of yours landed on the PR after that time, and don't post it again.")
     if siblings:
         lines.append("")
@@ -671,7 +672,9 @@ def cmd_nudge(a):
         with engine.Watch(d.parent.name).locked() as w:
             if not any(covers(t["spec"], a.url) for t in w.config["targets"]):
                 continue
-            w.prs.setdefault(a.url, {}).setdefault("recheck", []).append(f"nudge after a push of {a.head[:12]}")
+            rec = w.prs.setdefault(a.url, {})
+            rec.setdefault("recheck", []).append(f"nudge after a push of {a.head[:12]}")
+            rec.pop("timeout_retry", None)
             w.save()
             paused = w.paused
             tokens = [t["token"] for t in w.config["targets"] if t.get("token")]
@@ -697,6 +700,9 @@ def cmd_nudge(a):
 
 class PRSource:
     listed_slots_only = True
+    local_run_timeout = 20 * 60
+    filter_codex_fifo_roots = True
+    oldest_waiting_first = True
     version_field = "head"
     noun = "PRs"
 

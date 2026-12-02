@@ -1733,6 +1733,68 @@ class ClaudeAccounts(WatchCase):
                     else:
                         self.assertFalse(w.prs['_accounts'])
 
+    def test_generic_agent_watch_leaves_local_timeout_and_fifo_filtering_disabled(self):
+        self.init('--reviewer-model', 'gpt-6-astra')
+        w = self.aw.Watch('work').load()
+        self.assertIsNone(self.aw.SOURCE.local_run_timeout)
+        self.assertFalse(self.aw.SOURCE.filter_codex_fifo_roots)
+        pidfile = w.runs / f"{w.slug('one')}.pid"
+        pidfile.write_text('4242 start')
+        w.prs['one'] = {'last_run': {'started': self.aw.iso(self.clock - self.aw.dt.timedelta(minutes=30)),
+                                     'fingerprint': 'f1', 'reason': 'never settled by this watch', 'recheck': []}}
+        w.save()
+        with patch.object(self.aw, 'stop_local_run', side_effect=AssertionError('generic watch must not timeout')):
+            self.assertEqual(self.aw.enforce_local_timeouts(w, self.clock), [])
+        self.assertTrue(pidfile.exists())
+
+        # External launcher is also untouched even if a source enables local_run_timeout.
+        w.config['launcher'] = ['/bin/true']
+        with patch.object(self.aw.SOURCE, 'local_run_timeout', 60), \
+             patch.object(self.aw, 'stop_local_run', side_effect=AssertionError('launcher must not use local timeout')):
+            self.assertEqual(self.aw.enforce_local_timeouts(w, self.clock), [])
+
+        # Generic agent-watch Codex spawn does not inject FIFO writable_roots overrides.
+        codex_home = self.root / 'codex-home'
+        codex_home.mkdir()
+        good_dir = codex_home / 'good'
+        good_dir.mkdir()
+        fifo = codex_home / 'pipe.fifo'
+        os.mkfifo(fifo)
+        (codex_home / 'config.toml').write_text(
+            f'[sandbox_workspace_write]\nwritable_roots = ["{good_dir}", "{fifo}"]\n'
+        )
+        w.config.pop('launcher', None)
+        with patch.dict(os.environ, {'CODEX_HOME': str(codex_home)}), \
+             patch.object(self.aw.sys, 'platform', 'linux'), \
+             patch.object(self.aw.shutil, 'which', return_value='/bin/codex'), \
+             patch.object(self.aw, 'codex_logged_in', return_value=True), \
+             patch.object(self.aw, 'codex_git_dirs', return_value=[]), \
+             patch.object(self.aw, 'proc_start', return_value='start'), \
+             patch.object(self.aw.subprocess, 'Popen') as popen:
+            popen.return_value.pid = 4242
+            self.aw.spawn_run(w, 'one', 'brief')
+            argv = popen.call_args.args[0][7:]
+        self.assertFalse(any(a.startswith('sandbox_workspace_write.writable_roots=') for a in argv))
+
+    def test_generic_agent_watch_preserves_configured_list_order(self):
+        self.assertFalse(self.aw.SOURCE.oldest_waiting_first)
+        self.init('--max-parallel', '1')
+        # Tick 1: 'one' runs and 'two' waits.
+        self.settings['items'] = [item('one'), item('two')]
+        self.write()
+        self.tick()
+        self.assertEqual([k for k, _ in self.started], ['one'])
+        self.assertNotIn('queued_at', self.state().get('two', {}))
+        # Tick 2: 'one' finishes, 'zero' is listed ahead of older waiter 'two': generic agent-watch keeps list order.
+        self.alive.clear()
+        self.started.clear()
+        self.clock += self.aw.dt.timedelta(minutes=2)
+        self.settings['items'] = [item('zero'), item('two')]
+        self.write()
+        self.tick()
+        self.assertEqual([k for k, _ in self.started], ['zero'])
+        self.assertNotIn('queued_at', self.state().get('two', {}))
+
 
 if __name__ == '__main__':
     unittest.main()
