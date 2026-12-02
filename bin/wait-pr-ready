@@ -631,9 +631,10 @@ PR_ALWAYS_TRIGGER_TYPES = frozenset({"opened", "synchronize"})
 # Only `closed` cannot produce a run for an open, ready PR's head; all other
 # activity types (reopened, ready_for_review, labeled, edited, ...) may have fired.
 PR_NEVER_OPEN_HEAD_TYPES = frozenset({"closed"})
-# GitHub's documented diff limits for path-filter evaluation.
+# GitHub's documented diff limits for path-filter evaluation, and Contents API directory cap.
 GH_MAX_FILTER_FILES = 3000
 GH_MAX_FILTER_COMMITS = 1000
+GH_MAX_CONTENTS_ENTRIES = 1000
 
 
 class WorkflowParseError(Exception):
@@ -1181,6 +1182,8 @@ def _gh_list_workflows(owner, name, ref):
     entries = json.loads(r.stdout)
     if not isinstance(entries, list):
         raise RuntimeError("unexpected response listing .github/workflows")
+    if len(entries) >= GH_MAX_CONTENTS_ENTRIES:
+        raise WorkflowParseError(f".github/workflows/ listing reached GitHub's {GH_MAX_CONTENTS_ENTRIES}-entry cap")
     out = {}
     for e in entries:
         if not isinstance(e, dict):
@@ -1352,8 +1355,9 @@ def gh_workflow_triggers(owner, name, number, pr, head):
                     elif isinstance(res, tuple):
                         unknowns.append((wf_name, res[1]))
                 else:
-                    if _eval_raw(raw_head)[0] != "skip" or _eval_raw(raw_base)[0] != "skip":
-                        unknowns.append((wf_name, "differs between head and base and may trigger"))
+                    # A clean merge can combine edits from both sides (e.g. a branch filter on base
+                    # and a path filter on head) into a triggering workflow even if each side skips.
+                    unknowns.append((wf_name, "differs between head and base"))
             else:
                 side, entry, side_ref = ("head", he, head) if he else ("base", be, base_ref)
                 raw = _read_entry(entry, side_ref)

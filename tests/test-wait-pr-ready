@@ -2581,14 +2581,16 @@ class WorkflowTriggerProof(unittest.TestCase):
         self.assertEqual(code, 19, out)
         self.assertIn("ci.yml: differs between head and base", out)
 
-        # Workflow differs between head and base where both versions skip -> proven none (0).
+        # Workflow differs between head and base -> always unknown (19), even if both versions skip
+        # individually, because a clean merge can combine branch/path filter edits from both sides.
         code, out, _, _, _ = self.run_with_gh(
-            [self.unchecked_pr()] * 20,
-            {"ci.yml": "on: workflow_dispatch\n"},
-            [{"filename": "src/a.py"}],
-            base_workflow_files={"ci.yml": "on: schedule\n"},
+            [self.unchecked_pr()] * 30,
+            {"ci.yml": "on:\n  pull_request:\n    branches: [release]\n    paths: ['src/**']\n"},
+            [{"filename": "src/app.py"}],
+            base_workflow_files={"ci.yml": "on:\n  pull_request:\n    branches: [master]\n    paths: ['docs/**']\n"},
         )
-        self.assertEqual(code, 0, out)
+        self.assertEqual(code, 19, out)
+        self.assertIn("ci.yml: differs between head and base", out)
 
     def test_empty_changed_files_with_path_filter_is_unknown(self):
         for wf in (
@@ -2635,6 +2637,29 @@ class WorkflowTriggerProof(unittest.TestCase):
         )
         self.assertEqual(code, 19, out)
         self.assertIn("symlink", out)
+
+    def test_workflows_listing_at_1000_entry_cap_is_unknown(self):
+        # 998 non-workflow files + 1 skipping workflow = 999 entries (< cap) -> proven skip (0).
+        below_cap = [{"name": f"note-{i}.txt", "path": f".github/workflows/note-{i}.txt", "type": "file"}
+                     for i in range(998)]
+        code, out, _, _, _ = self.run_with_gh(
+            [self.unchecked_pr()] * 20,
+            {"manual.yml": "on: workflow_dispatch\n"},
+            [{"filename": "README.md"}],
+            extra_entries=below_cap,
+        )
+        self.assertEqual(code, 0, out)
+
+        # 999 non-workflow files + 1 skipping workflow = 1,000 entries (at cap) -> unknown (19).
+        at_cap = below_cap + [{"name": "note-998.txt", "path": ".github/workflows/note-998.txt", "type": "file"}]
+        code, out, _, _, _ = self.run_with_gh(
+            [self.unchecked_pr()] * 30,
+            {"manual.yml": "on: workflow_dispatch\n"},
+            [{"filename": "README.md"}],
+            extra_entries=at_cap,
+        )
+        self.assertEqual(code, 19, out)
+        self.assertIn("1000-entry cap", out)
 
     def test_ref_is_url_encoded_and_cache_keys_by_head_and_base(self):
         wf = "on:\n  pull_request:\n    branches: ['release/**']\n"
