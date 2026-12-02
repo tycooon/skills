@@ -2819,6 +2819,47 @@ class CodexLinuxFifoRoots(Base):
             argv = self._spawn_argv(root, platform="linux")
         self.assertFalse(any(a.startswith("sandbox_workspace_write.writable_roots=") for a in argv))
 
+    def test_linux_codex_run_dir_under_home_ignores_default_user_config_but_skips_nearer_project_config(self):
+        fake_home = Path(tempfile.mkdtemp(dir=TMP.name))
+        run_dir = fake_home / ".local" / "state" / "review-open-prs" / "work"
+        run_dir.mkdir(parents=True)
+        good_dir = fake_home / "allowed"
+        good_dir.mkdir()
+        fifo = fake_home / "jobserver.fifo"
+        os.mkfifo(fifo)
+        user_codex = fake_home / ".codex"
+        user_codex.mkdir()
+        (user_codex / "config.toml").write_text(
+            "[sandbox_workspace_write]\n"
+            f'writable_roots = ["{good_dir}", "{fifo}"]\n'
+        )
+        env = dict(os.environ, HOME=str(fake_home))
+        env.pop("CODEX_HOME", None)
+
+        # run_dir descends from HOME: ~/.codex/config.toml is the default user config, not a project config.
+        with patch.dict(os.environ, {"HOME": str(fake_home)}, clear=False):
+            self.assertEqual(rs.codex_filtered_writable_roots(env, str(run_dir)), [str(good_dir)])
+
+        # Overriding CODEX_HOME to a different root makes ~/.codex/config.toml a distinct ancestor config -> skip.
+        other_codex = fake_home / "other-codex"
+        other_codex.mkdir()
+        (other_codex / "config.toml").write_text(
+            "[sandbox_workspace_write]\n"
+            f'writable_roots = ["{good_dir}", "{fifo}"]\n'
+        )
+        with patch.dict(os.environ, {"HOME": str(fake_home), "CODEX_HOME": str(other_codex)}, clear=False):
+            self.assertIsNone(rs.codex_filtered_writable_roots(dict(os.environ), str(run_dir)))
+
+        # Adding a distinct nearer project config under run_dir skips the override.
+        project_codex = run_dir / ".codex"
+        project_codex.mkdir()
+        (project_codex / "config.toml").write_text(
+            "[sandbox_workspace_write]\n"
+            f'writable_roots = ["{good_dir}"]\n'
+        )
+        with patch.dict(os.environ, {"HOME": str(fake_home)}, clear=False):
+            self.assertIsNone(rs.codex_filtered_writable_roots(env, str(run_dir)))
+
     def test_no_fifo_or_non_linux_leaves_codex_argv_unchanged(self):
         root = Path(tempfile.mkdtemp(dir=TMP.name))
         good_dir = root / "cache"

@@ -1205,14 +1205,24 @@ def _writable_roots_from_table(data):
     return None
 
 
-def _has_project_codex_config(run_dir):
+def _has_project_codex_config(run_dir, user_config_path):
     if not run_dir:
         return False
     try:
         base = Path(run_dir).resolve()
+        user_resolved = user_config_path.resolve()
     except OSError:
         return True
-    return any((parent / ".codex" / "config.toml").exists() for parent in (base, *base.parents))
+    for parent in (base, *base.parents):
+        candidate = parent / ".codex" / "config.toml"
+        if candidate.exists():
+            try:
+                if candidate.resolve() == user_resolved:
+                    continue
+            except OSError:
+                return True
+            return True
+    return False
 
 
 def codex_filtered_writable_roots(env, run_dir=None):
@@ -1224,6 +1234,7 @@ def codex_filtered_writable_roots(env, run_dir=None):
     if sys.version_info < (3, 11):
         return None
     codex_home = Path(env.get("CODEX_HOME") or "~/.codex").expanduser()
+    user_config_path = codex_home / "config.toml"
     managed_paths = (
         Path("/etc/codex/config.toml"),
         Path("/etc/codex/managed_config.toml"),
@@ -1231,9 +1242,9 @@ def codex_filtered_writable_roots(env, run_dir=None):
     )
     if any(p.exists() for p in managed_paths):
         return None
-    if _has_project_codex_config(run_dir):
+    if _has_project_codex_config(run_dir, user_config_path):
         return None
-    user_cfg = _read_toml(codex_home / "config.toml")
+    user_cfg = _read_toml(user_config_path)
     if user_cfg is None:
         return None
     if isinstance(user_cfg.get("profile"), str) and user_cfg["profile"]:
