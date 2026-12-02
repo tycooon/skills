@@ -2173,7 +2173,8 @@ class CodexRunner(Base):
         w.config["runner"] = "claude"
         w.config["claude_config"] = "/unused-account"
         self.addCleanup((w.runs / f"{w.slug(PR1)}.pid").unlink, missing_ok=True)
-        with patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": "/inherited-account"}), \
+        with patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": "/inherited-account",
+                                     "CODEX_HOME": str(w.dir / "no-codex-home")}), \
              patch.object(rs.shutil, "which", return_value="/bin/codex"), \
              patch.object(rs.engine, "codex_logged_in", return_value=True), \
              patch.object(rs.engine, "codex_git_dirs", return_value=[]), \
@@ -2408,6 +2409,393 @@ class RunHistory(Base):
             with self.subTest(method=method), patch.object(Path, method, fail_in_runs):
                 code, _ = self.cli("tick", self.watch)
                 self.assertEqual(code, 0)
+
+
+class LocalRunTimeoutAndBackoff(Base):
+    def setUp(self):
+        super().setUp()
+        self.now = rs.parse_time("2026-10-23T12:00:00Z")
+        rs.engine.now_utc = lambda: self.now
+
+    def advance(self, **delta):
+        self.now += rs.dt.timedelta(**delta)
+
+    def spawn_real_sleeper(self, w, url, script, model=None):
+        """Launch a real subprocess in its own process group with a valid pidfile and log."""
+        slug = w.slug(url)
+        directory = w.runs / slug
+        directory.mkdir(parents=True, exist_ok=True)
+        stamp = self.now.strftime("%Y%m%dT%H%M%SZ")
+        log_path = directory / f"{stamp}.jsonl"
+        log_path.write_text('{"type":"turn.started"}\n')
+        pidfile = w.runs / f"{slug}.pid"
+        p = rs.subprocess.Popen(["/bin/sh", "-c", script], start_new_session=True,
+                                stdout=rs.subprocess.DEVNULL, stderr=rs.subprocess.DEVNULL)
+        self.addCleanup(self._cleanup_proc, p)
+        pidfile.write_text(f"{p.pid} {rs.proc_start(p.pid) or ''}")
+        return p, pidfile, log_path
+
+    def _cleanup_proc(self, p):
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(p.pid, rs.signal.SIGKILL)
+        with contextlib.suppress(OSError):
+            p.wait(timeout=2)
+
+    def test_local_timeout_terminates_process_group_for_both_runners_and_shows_in_status(self):
+        for model in ("sonnet", "gpt-6-astra"):
+            with self.subTest(model=model):
+                watch = f"{self.watch}_{model.replace('-', '_')}"
+                self.cli("init", watch, "--target", "acme/app", "--own", "review-bot",
+                         "--reviewer-model", model, "--max-parallel", "1")
+                self.listing["acme/app"] = [row(PR1), row(PR2)]
+                self.now = rs.parse_time("2026-10-23T12:00:00Z")
+                w = rs.Watch(watch).load()
+                p, pidfile, log_path = self.spawn_real_sleeper(w, PR1, "sleep 60")
+                w.prs[PR1] = {"last_run": {"started": rs.iso(self.now), "head": A, "reason": "never reviewed by this watch",
+                                           "recheck": [], "model": model, "log": str(log_path.relative_to(w.dir))}}
+                w.save()
+
+                # Before 20 minutes: still running, occupies slot, PR2 waits.
+                self.advance(minutes=19, seconds=59)
+                self.spawned.clear()
+                code, out = self.cli("tick", watch)
+                self.assertEqual(code, 0)
+                self.assertEqual(self.spawned, [])
+                self.assertIsNotNone(rs.our_pid(pidfile))
+                self.assertIn("run still in flight", out)
+
+                # At 20 minutes: stopped, slot freed, log preserved, PR1 backs off 2m, PR2 starts immediately.
+                self.advance(seconds=1)
+                code, out = self.cli("tick", watch)
+                self.assertEqual(code, 0)
+                self.assertIn("ERROR", out)
+                self.assertIn("timed out after 20m", out)
+                self.assertIn("backing off 2m", out)
+                self.assertFalse(pidfile.exists())
+                self.assertIsNone(rs.our_pid(pidfile))
+                self.assertEqual(log_path.read_text(), '{"type":"turn.started"}\n')
+                self.assertTrue(log_path.with_suffix(".failed").exists())
+                self.assertEqual([u for u, _ in self.spawned], [PR2])
+                state = json.loads((rs.HOME / watch / "prs.json").read_text())
+                self.assertNotIn("settled", state[PR1])
+                self.assertTrue(state[PR1]["last_run"]["timed_out"])
+                self.assertEqual(state[PR1]["last_run"]["stop_signal"], "SIGTERM")
+                self.assertEqual(state[PR1]["timeout_retry"], {
+                    "head": A, "count": 1, "until": "2026-10-23T12:22:00Z", "last_at": "2026-10-23T12:20:00Z"
+                })
+                self.assertEqual(rs.Watch(watch).load().config["reviewer_model"], model)
+
+                # Status displays timeout reason, retry time, and log path.
+                code, status = self.cli("status", watch)
+                self.assertEqual(code, 0)
+                self.assertIn("timed out after 20m at 2026-10-23T12:20:00Z", status)
+                self.assertIn("retry after 2026-10-23T12:22:00Z", status)
+                self.assertIn(log_path.name, status)
+                self.assertIn("ERROR", (w.dir / "scan.log").read_text())
+
+    def test_sigterm_refusal_escalates_to_sigkill_and_frees_slot_only_after_stopped(self):
+        self.cli("init", self.watch, "--target", "acme/app", "--own", "review-bot",
+                 "--reviewer-model", "sonnet", "--max-parallel", "1")
+        self.listing["acme/app"] = [row(PR1), row(PR2)]
+        w = rs.Watch(self.watch).load()
+        p, pidfile, log_path = self.spawn_real_sleeper(w, PR1, "trap '' TERM; sleep 60")
+        # Give the shell a moment to install the TERM trap.
+        rs.time.sleep(0.1)
+        w.prs[PR1] = {"last_run": {"started": rs.iso(self.now), "head": A, "reason": "never reviewed by this watch",
+                                   "recheck": [], "model": "sonnet", "log": str(log_path.relative_to(w.dir))}}
+        w.save()
+        self.advance(minutes=20)
+        with patch.object(rs.engine, "LOCAL_STOP_GRACE", 0.15), \
+             patch.object(rs.engine, "LOCAL_KILL_GRACE", 1.0), \
+             patch.object(rs.engine, "LOCAL_STOP_POLL", 0.02):
+            code, out = self.cli("tick", self.watch)
+        self.assertEqual(code, 0)
+        self.assertIn("via SIGKILL", out)
+        self.assertFalse(pidfile.exists())
+        self.assertFalse(rs.pgid_alive(p.pid))
+        self.assertEqual(self.prs()[PR1]["last_run"]["stop_signal"], "SIGKILL")
+        self.assertEqual([u for u, _ in self.spawned], [PR2])
+
+    def test_refusal_after_sigkill_keeps_slot_occupied_and_does_not_relaunch(self):
+        self.cli("init", self.watch, "--target", "acme/app", "--own", "review-bot",
+                 "--reviewer-model", "sonnet", "--max-parallel", "1")
+        self.listing["acme/app"] = [row(PR1), row(PR2)]
+        w = rs.Watch(self.watch).load()
+        pidfile = w.runs / f"{w.slug(PR1)}.pid"
+        pidfile.write_text("4242 start")
+        w.prs[PR1] = {"last_run": {"started": rs.iso(self.now), "head": A, "reason": "never reviewed by this watch",
+                                   "recheck": [], "model": "sonnet"}}
+        w.save()
+        self.advance(minutes=21)
+        with patch.object(rs.engine, "our_pid", side_effect=lambda f: 4242 if f == pidfile and f.exists() else None), \
+             patch.object(rs.engine, "stop_local_run", return_value=("refused", "still alive after SIGKILL")):
+            code, out = self.cli("tick", self.watch)
+        self.assertEqual(code, 0)
+        self.assertIn("ERROR", out)
+        self.assertIn("slot remains occupied", out)
+        self.assertTrue(pidfile.exists())
+        self.assertEqual(self.spawned, [])
+        self.assertNotIn("timeout_retry", self.prs()[PR1])
+
+    def test_pid_reuse_does_not_signal_unrelated_process(self):
+        self.listing["acme/app"] = [row(PR1)]
+        w = rs.Watch(self.watch).load()
+        pidfile = w.runs / f"{w.slug(PR1)}.pid"
+        pidfile.write_text(f"{os.getpid()} Mon Jan  1 00:00:00 2001")
+        w.prs[PR1] = {"last_run": {"started": rs.iso(self.now), "head": A, "reason": "never reviewed by this watch",
+                                   "recheck": [], "model": "sonnet"}}
+        w.save()
+        self.advance(minutes=25)
+        with patch.object(rs.engine, "stop_local_run", side_effect=AssertionError("must not signal reused pid")):
+            code, out = self.cli("tick", self.watch)
+        self.assertEqual(code, 0)
+        self.assertNotIn("timed out", out)
+        self.assertEqual([u for u, _ in self.spawned], [PR1])
+
+    def test_completed_run_and_settlement_racing_deadline_keep_results(self):
+        self.listing["acme/app"] = [row(PR1), row(PR2)]
+        w = rs.Watch(self.watch).load()
+        pid1 = w.runs / f"{w.slug(PR1)}.pid"
+        pid2 = w.runs / f"{w.slug(PR2)}.pid"
+        pid1.write_text("1111 start1")
+        pid2.write_text("2222 start2")
+        w.prs[PR1] = {
+            "last_run": {"started": rs.iso(self.now), "head": A, "reason": "never reviewed by this watch", "recheck": []},
+            "settled": {"head": A, "updated": RECENT, "at": "2026-10-23T12:19:59Z", "verdict": "approved", "weighed": []},
+        }
+        w.prs[PR2] = {
+            "last_run": {"started": rs.iso(self.now), "head": A, "reason": "never reviewed by this watch", "recheck": []},
+        }
+        w.save()
+        self.advance(minutes=20)
+        # PR1 is already settled (must not be killed); PR2 exited just as signal was attempted (already_exited).
+        with patch.object(rs.engine, "our_pid", side_effect=lambda f: 1111 if f == pid1 else (2222 if f == pid2 else None)), \
+             patch.object(rs.engine, "stop_local_run", side_effect=lambda f, pid: (
+                 self.fail("settled run must not be killed") if f == pid1 else ("already_exited", None))):
+            code, out = self.cli("tick", self.watch)
+        self.assertEqual(code, 0)
+        self.assertNotIn("timed out", out)
+        state = self.prs()
+        self.assertEqual(state[PR1]["settled"]["verdict"], "approved")
+        self.assertNotIn("timed_out", state[PR1]["last_run"])
+        self.assertNotIn("timeout_retry", state[PR1])
+        self.assertNotIn("timed_out", state[PR2]["last_run"])
+        self.assertNotIn("timeout_retry", state[PR2])
+
+    def test_backoff_progression_preserves_brief_history_and_resets_on_new_head_nudge_or_settle(self):
+        self.cli("init", self.watch, "--target", "acme/app", "--own", "review-bot",
+                 "--reviewer-model", "sonnet", "--max-parallel", "1")
+        self.listing["acme/app"] = [row(PR1)]
+        w = rs.Watch(self.watch).load()
+        pidfile = w.runs / f"{w.slug(PR1)}.pid"
+        expected_delays = [2, 4, 8, 15, 15]
+        first_started = None
+
+        for attempt, delay_min in enumerate(expected_delays, start=1):
+            self.spawned.clear()
+            code, _ = self.cli("tick", self.watch)
+            self.assertEqual(code, 0)
+            self.assertEqual([u for u, _ in self.spawned], [PR1])
+            started = rs.iso(self.now)
+            if first_started is None:
+                first_started = started
+            else:
+                # Duplicate-post protection preserves the earliest unsettled run start time.
+                self.assertIn(f"An earlier run started {first_started} for head `{A[:12]}` and never settled",
+                              self.spawned[0][1])
+            pidfile.write_text(f"{3000 + attempt} start")
+            self.advance(minutes=20)
+            self.spawned.clear()
+            with patch.object(rs.engine, "our_pid", side_effect=lambda f, p=3000 + attempt: p if f.exists() else None), \
+                 patch.object(rs.engine, "stop_local_run", return_value=("stopped", "SIGTERM")):
+                code, out = self.cli("tick", self.watch)
+            self.assertEqual(code, 0)
+            self.assertIn(f"backing off {delay_min}m", out)
+            self.assertEqual(self.spawned, [])
+            self.assertEqual(self.prs()[PR1]["timeout_retry"]["count"], attempt)
+            # Still backed off 1 second before expiry.
+            self.advance(minutes=delay_min - 1, seconds=59)
+            code, out = self.cli("tick", self.watch)
+            self.assertEqual(code, 0)
+            self.assertIn("backing off until", out)
+            self.assertEqual(self.spawned, [])
+            # Advance 1 second to reach retry time.
+            self.advance(seconds=1)
+
+        # New head clears delay immediately without waiting.
+        w = rs.Watch(self.watch).load()
+        w.prs[PR1]["timeout_retry"] = {"head": A, "count": 4, "until": rs.iso(self.now + rs.dt.timedelta(minutes=15)),
+                                       "last_at": rs.iso(self.now)}
+        w.save()
+        self.listing["acme/app"] = [row(PR1, head=B)]
+        self.spawned.clear()
+        code, _ = self.cli("tick", self.watch)
+        self.assertEqual(code, 0)
+        self.assertEqual([u for u, _ in self.spawned], [PR1])
+        self.assertNotIn("timeout_retry", self.prs()[PR1])
+
+        # Explicit nudge clears delay immediately on the same head.
+        w = rs.Watch(self.watch).load()
+        w.prs[PR1]["timeout_retry"] = {"head": B, "count": 2, "until": rs.iso(self.now + rs.dt.timedelta(minutes=4)),
+                                       "last_at": rs.iso(self.now)}
+        w.save()
+        with patch.object(rs.subprocess, "Popen"):
+            code, _ = self.cli("nudge", PR1, "--head", B)
+        self.assertEqual(code, 0)
+        self.assertNotIn("timeout_retry", self.prs()[PR1])
+        self.spawned.clear()
+        code, _ = self.cli("tick", self.watch)
+        self.assertEqual(code, 0)
+        self.assertEqual([u for u, _ in self.spawned], [PR1])
+
+        # Successful settle clears retry state.
+        w = rs.Watch(self.watch).load()
+        w.prs[PR1]["timeout_retry"] = {"head": B, "count": 3, "until": rs.iso(self.now + rs.dt.timedelta(minutes=8)),
+                                       "last_at": rs.iso(self.now)}
+        w.save()
+        self.activity[PR1] = act(head=B)
+        code, _ = self.cli("settle", self.watch, PR1, "--head", B, *SINCE)
+        self.assertEqual(code, 0)
+        self.assertNotIn("timeout_retry", self.prs()[PR1])
+
+    def test_paused_watch_and_dry_run_do_not_kill_or_relaunch(self):
+        self.listing["acme/app"] = [row(PR1)]
+        w = rs.Watch(self.watch).load()
+        pidfile = w.runs / f"{w.slug(PR1)}.pid"
+        pidfile.write_text("5555 start")
+        w.prs[PR1] = {"last_run": {"started": rs.iso(self.now), "head": A, "reason": "never reviewed by this watch",
+                                   "recheck": []}}
+        w.save()
+        self.advance(minutes=25)
+
+        with patch.object(rs.engine, "our_pid", return_value=5555), \
+             patch.object(rs.engine, "stop_local_run", side_effect=AssertionError("must not kill")):
+            # Dry run does not kill or relaunch.
+            code, _ = self.cli("tick", self.watch, "--dry-run")
+            self.assertEqual(code, 0)
+            self.assertTrue(pidfile.exists())
+            self.assertEqual(self.spawned, [])
+            # Paused watch does not kill or relaunch.
+            self.cli("pause", self.watch)
+            code, _ = self.cli("tick", self.watch)
+            self.assertEqual(code, 0)
+            self.assertTrue(pidfile.exists())
+            self.assertEqual(self.spawned, [])
+
+
+class CodexLinuxFifoRoots(Base):
+    def setUp(self):
+        super().setUp()
+        self.cli("model", self.watch, "gpt-6-astra", "--effort", "high")
+        self.w = rs.Watch(self.watch).load()
+
+    def _spawn_argv(self, codex_home, platform="linux"):
+        with patch.dict(os.environ, {"CODEX_HOME": str(codex_home)}), \
+             patch.object(rs.engine.sys, "platform", platform), \
+             patch.object(rs.shutil, "which", return_value="/bin/codex"), \
+             patch.object(rs.engine, "codex_logged_in", return_value=True), \
+             patch.object(rs.engine, "codex_git_dirs", return_value=["/tmp/repo/.git"]), \
+             patch.object(rs.engine, "proc_start", return_value="start"), \
+             patch.object(rs.subprocess, "Popen") as popen:
+            popen.return_value.pid = 4242
+            rs.spawn_run(self.w, PR1, "codex brief")
+            return popen.call_args.args[0][7:]
+
+    def test_linux_codex_omits_existing_fifo_and_preserves_directories_and_flags(self):
+        root = Path(tempfile.mkdtemp(dir=TMP.name))
+        good_dir = root / "cache"
+        good_dir.mkdir()
+        missing = root / "not-yet-created"
+        fifo = root / "jobserver.fifo"
+        os.mkfifo(fifo)
+        fifo_link = root / "jobserver-link.fifo"
+        fifo_link.symlink_to(fifo)
+        cfg = root / "config.toml"
+        original = (
+            "[sandbox_workspace_write]\n"
+            "network_access = true\n"
+            f'writable_roots = ["{good_dir}", "{fifo}", "{missing}", "{fifo_link}"]\n'
+        )
+        cfg.write_text(original)
+        argv = self._spawn_argv(root, platform="linux")
+        self.assertIn("sandbox_workspace_write.network_access=true", argv)
+        self.assertIn("--approve-for-me", argv)
+        self.assertIn("--add-dir", argv)
+        self.assertIn("/tmp/repo/.git", argv)
+        override = [a for a in argv if a.startswith("sandbox_workspace_write.writable_roots=")]
+        self.assertEqual(override, [f"sandbox_workspace_write.writable_roots={json.dumps([str(good_dir), str(missing)])}"])
+        # Global config is never modified.
+        self.assertEqual(cfg.read_text(), original)
+
+    def test_linux_codex_preserves_active_profile_roots_minus_fifo(self):
+        root = Path(tempfile.mkdtemp(dir=TMP.name))
+        base_dir, prof_dir, v2_dir = root / "base", root / "prof", root / "v2"
+        for d in (base_dir, prof_dir, v2_dir):
+            d.mkdir()
+        fifo = root / "pipe.fifo"
+        os.mkfifo(fifo)
+        (root / "config.toml").write_text(
+            'profile = "work"\n'
+            "[sandbox_workspace_write]\n"
+            f'writable_roots = ["{base_dir}"]\n'
+            "[profiles.work.sandbox_workspace_write]\n"
+            f'writable_roots = ["{prof_dir}", "{fifo}"]\n'
+        )
+        argv = self._spawn_argv(root, platform="linux")
+        self.assertIn(f"sandbox_workspace_write.writable_roots={json.dumps([str(prof_dir)])}", argv)
+
+        # v2 profile file ($CODEX_HOME/<name>.config.toml) layers over base config.toml.
+        (root / "work.config.toml").write_text(
+            "[sandbox_workspace_write]\n"
+            f'writable_roots = ["{v2_dir}", "{fifo}"]\n'
+        )
+        argv = self._spawn_argv(root, platform="linux")
+        self.assertIn(f"sandbox_workspace_write.writable_roots={json.dumps([str(v2_dir)])}", argv)
+
+    def test_no_fifo_or_non_linux_leaves_codex_argv_unchanged(self):
+        root = Path(tempfile.mkdtemp(dir=TMP.name))
+        good_dir = root / "cache"
+        good_dir.mkdir()
+        fifo = root / "pipe.fifo"
+        os.mkfifo(fifo)
+
+        # No FIFO in config -> no override flag.
+        (root / "config.toml").write_text(f'[sandbox_workspace_write]\nwritable_roots = ["{good_dir}"]\n')
+        argv = self._spawn_argv(root, platform="linux")
+        self.assertFalse(any(a.startswith("sandbox_workspace_write.writable_roots=") for a in argv))
+
+        # Non-Linux with FIFO -> no override flag.
+        (root / "config.toml").write_text(f'[sandbox_workspace_write]\nwritable_roots = ["{good_dir}", "{fifo}"]\n')
+        argv = self._spawn_argv(root, platform="darwin")
+        self.assertFalse(any(a.startswith("sandbox_workspace_write.writable_roots=") for a in argv))
+
+    @unittest.skipUnless(sys.platform == "linux" and rs.shutil.which("codex"), "Linux codex CLI boundary smoke")
+    def test_linux_codex_sandbox_smoke_with_disposable_fifo(self):
+        root = Path(tempfile.mkdtemp(dir=TMP.name))
+        good_dir = root / "cache"
+        good_dir.mkdir()
+        fifo = root / "jobserver.fifo"
+        os.mkfifo(fifo)
+        (root / "config.toml").write_text(
+            "[sandbox_workspace_write]\n"
+            f'writable_roots = ["{good_dir}", "{fifo}"]\n'
+        )
+        env = dict(os.environ, CODEX_HOME=str(root))
+        roots = rs.codex_filtered_writable_roots(env, str(root))
+        self.assertEqual(roots, [str(good_dir)])
+        # Without override, Linux sandbox panics with ENOTDIR on the FIFO root.
+        unfiltered = rs.subprocess.run(
+            ["codex", "sandbox", "-c", 'sandbox_mode="workspace-write"', "--", "/bin/true"],
+            env=env, capture_output=True, text=True, timeout=30,
+        )
+        self.assertIn("Not a directory", unfiltered.stderr)
+        # With the filtered override, the FIFO ENOTDIR panic does not occur.
+        filtered = rs.subprocess.run(
+            ["codex", "sandbox", "-c", 'sandbox_mode="workspace-write"',
+             "-c", f"sandbox_workspace_write.writable_roots={json.dumps(roots)}", "--", "/bin/true"],
+            env=env, capture_output=True, text=True, timeout=30,
+        )
+        self.assertNotIn("Not a directory", filtered.stderr)
 
 
 class Covers(unittest.TestCase):

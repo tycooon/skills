@@ -111,6 +111,7 @@ import re
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -130,6 +131,10 @@ _codex_logged_in = None
 CHAIN_AFTER = 60
 RUNS_TO_KEEP = 10
 RUN_RETENTION_DAYS = 30
+LOCAL_STOP_GRACE = 5.0
+LOCAL_KILL_GRACE = 2.0
+LOCAL_STOP_POLL = 0.05
+TIMEOUT_BACKOFF = (120, 240, 480, 900)
 SHARED = ("CLAUDE.md", "settings.json", "skills", "plugins")
 WRAPPER = """exe=$1 watch=$2 min=$3; shift 3
 start=$(date +%s)
@@ -201,6 +206,153 @@ def our_pid(pidfile):
     except (FileNotFoundError, ValueError):
         return None
     return pid if proc_start(pid) == start.strip() else None
+
+
+def format_duration(seconds):
+    if seconds is None:
+        return "timeout"
+    seconds = int(seconds)
+    mins, secs = divmod(seconds, 60)
+    if mins and secs:
+        return f"{mins}m{secs}s"
+    if mins:
+        return f"{mins}m"
+    return f"{secs}s"
+
+
+def pgid_alive(pgid):
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def _local_run_alive(pidfile, pid, own_pgid):
+    with contextlib.suppress(ChildProcessError):
+        os.waitpid(pid, os.WNOHANG)
+    if our_pid(pidfile) == pid:
+        return True
+    return own_pgid and pgid_alive(pid)
+
+
+def _signal_local_run(pid, own_pgid, sig):
+    if own_pgid:
+        os.killpg(pid, sig)
+    else:
+        os.kill(pid, sig)
+
+
+def stop_local_run(pidfile, pid):
+    """Terminate a timed-out local run's process group with SIGTERM and bounded SIGKILL escalation.
+
+    Returns ('already_exited', None), ('stopped', 'SIGTERM'|'SIGKILL'), or ('refused', detail).
+    """
+    if our_pid(pidfile) != pid:
+        return "already_exited", None
+    try:
+        own_pgid = os.getpgid(pid) == pid
+    except ProcessLookupError:
+        return "already_exited", None
+    except PermissionError as e:
+        return "refused", str(e)
+    try:
+        _signal_local_run(pid, own_pgid, signal.SIGTERM)
+    except ProcessLookupError:
+        return "already_exited", None
+    except PermissionError as e:
+        return "refused", str(e)
+    deadline = time.monotonic() + LOCAL_STOP_GRACE
+    while time.monotonic() < deadline:
+        if not _local_run_alive(pidfile, pid, own_pgid):
+            return "stopped", "SIGTERM"
+        time.sleep(LOCAL_STOP_POLL)
+    if not _local_run_alive(pidfile, pid, own_pgid):
+        return "stopped", "SIGTERM"
+    if not own_pgid and our_pid(pidfile) != pid:
+        return "stopped", "SIGTERM"
+    try:
+        _signal_local_run(pid, own_pgid, signal.SIGKILL)
+    except ProcessLookupError:
+        return "stopped", "SIGTERM"
+    except PermissionError as e:
+        return "refused", str(e)
+    deadline = time.monotonic() + LOCAL_KILL_GRACE
+    while time.monotonic() < deadline:
+        if not _local_run_alive(pidfile, pid, own_pgid):
+            return "stopped", "SIGKILL"
+        time.sleep(LOCAL_STOP_POLL)
+    if not _local_run_alive(pidfile, pid, own_pgid):
+        return "stopped", "SIGKILL"
+    return "refused", f"process {'group ' if own_pgid else ''}{pid} still alive after SIGKILL"
+
+
+def enforce_local_timeouts(w, now):
+    """Stop local runs exceeding SOURCE.local_run_timeout, freeing slots only once stopped."""
+    timeout = getattr(SOURCE, "local_run_timeout", None)
+    if not timeout or w.config.get("launcher"):
+        return []
+    notes = []
+    changed = False
+    version_field = SOURCE.version_field
+    for key, rec in list(w.prs.items()):
+        if key.startswith("_") or not isinstance(rec, dict):
+            continue
+        run = rec.get("last_run") or {}
+        started = run.get("started")
+        if not started:
+            continue
+        done = rec.get("settled")
+        if done and done.get("at") and done["at"] >= started:
+            continue
+        try:
+            elapsed = (now - parse_time(started)).total_seconds()
+        except (ValueError, TypeError):
+            continue
+        if elapsed < timeout:
+            continue
+        run_key = run.get("run_key", key)
+        pidfile = w.runs / f"{w.slug(run_key)}.pid"
+        pid = our_pid(pidfile)
+        if pid is None:
+            continue
+        outcome, detail = stop_local_run(pidfile, pid)
+        if outcome == "already_exited":
+            continue
+        if outcome == "refused":
+            notes.append(
+                f"ERROR {key}: run started {started} exceeded {format_duration(timeout)} timeout "
+                f"but could not stop pid {pid} ({detail}); slot remains occupied"
+            )
+            continue
+        with contextlib.suppress(OSError):
+            pidfile.unlink()
+        run["timed_out"] = True
+        run["timeout_at"] = iso(now)
+        run["timeout_seconds"] = timeout
+        run["stop_signal"] = detail
+        if run.get("log"):
+            log = w.dir / run["log"]
+            if log.parent.is_dir():
+                with contextlib.suppress(OSError):
+                    log.with_suffix(".failed").write_text(f"timed out after {format_duration(timeout)}\n")
+        run_version = run.get(version_field)
+        prev_retry = rec.get("timeout_retry") or {}
+        same_version = run_version is not None and prev_retry.get(version_field) == run_version
+        count = prev_retry.get("count", 0) + 1 if same_version else 1
+        delay = TIMEOUT_BACKOFF[min(count - 1, len(TIMEOUT_BACKOFF) - 1)]
+        until = iso(now + dt.timedelta(seconds=delay))
+        rec["timeout_retry"] = {version_field: run_version, "count": count, "until": until, "last_at": iso(now)}
+        changed = True
+        notes.append(
+            f"ERROR {key}: run started {started} timed out after {format_duration(timeout)} "
+            f"(stopped pid {pid} via {detail}); backing off {format_duration(delay)} until {until}"
+        )
+    if changed:
+        w.save()
+    return notes
 
 
 def notify(message):
@@ -423,11 +575,15 @@ def cmd_tick(a, spawn=None):
 def tick(w, a, spawn):
     cfg, now = w.config, now_utc()
     w.account_problems = []
+    timeout_notes = []
     if not a.dry_run:
         examine_account_runs(w, now)
         prune_idle_runs(w, now)
+        timeout_notes = enforce_local_timeouts(w, now)
     account_wait = accounts_waiting(w) if w.runner == "claude" and not cfg.get("launcher") else None
     listed, failed, accounting, finished = SOURCE.list(w, now)
+    if timeout_notes:
+        accounting = [*timeout_notes, *accounting]
     all_unread = bool(failed) and len(failed) == len(SOURCE.targets(w))
     owed = []
     held = []
@@ -435,16 +591,32 @@ def tick(w, a, spawn):
         if a.only and key != a.only:
             continue
         rec = w.prs.setdefault(key, {})
+        version = row[SOURCE.version_field]
         attempts = rec.get("attempts", {})
-        if cfg.get("source_cmd") and attempts and attempts.get("fingerprint") != row[SOURCE.version_field]:
+        if cfg.get("source_cmd") and attempts and attempts.get("fingerprint") != version:
             rec.pop("attempts", None)
+        timeout_retry = rec.get("timeout_retry")
+        if timeout_retry and timeout_retry.get(SOURCE.version_field) != version:
+            if not a.dry_run:
+                rec.pop("timeout_retry", None)
+            timeout_retry = None
         reason = SOURCE.owed(rec, row, a.full)
         if not reason:
             continue
         if w.running(key):
             accounting.append(f"{key}: owed ({reason}), run still in flight")
             continue
-        version = row[SOURCE.version_field]
+        if timeout_retry and timeout_retry.get("until"):
+            try:
+                retry_until = parse_time(timeout_retry["until"])
+            except (ValueError, TypeError):
+                retry_until = None
+            if retry_until and retry_until > now:
+                accounting.append(
+                    f"{key}: owed ({reason}), backing off until {timeout_retry['until']} "
+                    f"after timeout #{timeout_retry.get('count', 1)}"
+                )
+                continue
         attempts = rec.get("attempts", {})
         count = attempts.get("count", 0) if attempts.get("fingerprint") == version else 0
         if cfg.get("max_attempts") and count >= cfg["max_attempts"]:
@@ -514,6 +686,9 @@ def tick(w, a, spawn):
                 run["account"] = w.run_account
             if log is not None:
                 run["log"] = log
+            prev_run, done = rec.get("last_run") or {}, rec.get("settled")
+            if prev_run.get("started") and not (done and done["at"] >= prev_run["started"]):
+                run["unsettled_since"] = prev_run.get("unsettled_since") or prev_run["started"]
             rec["last_run"] = run
             started_urls.append(k)
             accounting.append(f"{k}: started a run ({reason})")
@@ -595,6 +770,7 @@ def finish_settle(w, key, record, log_line, message, rechecks=()):
         entries = w.prs.setdefault(target, {}).setdefault("recheck", [])
         if entry not in entries:
             entries.append(entry)
+    rec.pop("timeout_retry", None)
     rec["settled"] = record
     w.save()
     w.log(log_line)
@@ -953,9 +1129,16 @@ def failed_runs_problem(w):
         if outcome and outcome["usage_limit"]:
             return None
         success, error = outcome["result"] if outcome else run_result(log)
-        if success and log not in w.failed_logs and not log.with_suffix(".failed").exists():
+        failed_marker = log.with_suffix(".failed")
+        marker_exists = failed_marker.exists()
+        if success and log not in w.failed_logs and not marker_exists:
             return None
         if newest_error is None:
+            if marker_exists and (success or error == "no result in the log"):
+                with contextlib.suppress(OSError):
+                    note = failed_marker.read_text().strip()
+                    if note:
+                        error = note
             newest_error = error
     return (f"watch {w.name}: the last {FAILED_RUNS_BEFORE_ALERT} runs failed: {newest_error}; "
             f"see `{TOOL} status {w.name}`")
@@ -987,6 +1170,77 @@ def prune_idle_runs(w, now):
                     with contextlib.suppress(OSError):
                         path.unlink()
                 directory.rmdir()
+
+
+def _read_toml(path):
+    try:
+        import tomllib
+    except ImportError:
+        return None
+    try:
+        if not path.is_file():
+            return None
+        return tomllib.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, ValueError):
+        return None
+
+
+def _is_existing_fifo(raw_path, base_dir):
+    if not isinstance(raw_path, str) or not raw_path:
+        return False
+    try:
+        p = Path(raw_path).expanduser()
+        if not p.is_absolute() and base_dir:
+            p = Path(base_dir) / p
+        return stat.S_ISFIFO(p.stat().st_mode)
+    except OSError:
+        return False
+
+
+def _writable_roots_from_table(data):
+    if not isinstance(data, dict):
+        return None
+    section = data.get("sandbox_workspace_write")
+    if isinstance(section, dict) and isinstance(section.get("writable_roots"), list):
+        return section["writable_roots"]
+    return None
+
+
+def codex_filtered_writable_roots(env, run_dir=None):
+    """Return workspace-write writable_roots with existing FIFOs omitted, or None if unchanged."""
+    codex_home = Path(env.get("CODEX_HOME") or "~/.codex").expanduser()
+    roots = None
+    profile = None
+    system_cfg = _read_toml(Path("/etc/codex/config.toml"))
+    if system_cfg is not None:
+        if isinstance(system_cfg.get("profile"), str) and system_cfg["profile"]:
+            profile = system_cfg["profile"]
+        if (found := _writable_roots_from_table(system_cfg)) is not None:
+            roots = found
+    user_cfg = _read_toml(codex_home / "config.toml")
+    if user_cfg is not None:
+        if isinstance(user_cfg.get("profile"), str) and user_cfg["profile"]:
+            profile = user_cfg["profile"]
+        if (found := _writable_roots_from_table(user_cfg)) is not None:
+            roots = found
+    if profile:
+        if isinstance(user_cfg, dict):
+            profiles = user_cfg.get("profiles")
+            if isinstance(profiles, dict) and (found := _writable_roots_from_table(profiles.get(profile))) is not None:
+                roots = found
+        profile_cfg = _read_toml(codex_home / f"{profile}.config.toml")
+        if (found := _writable_roots_from_table(profile_cfg)) is not None:
+            roots = found
+    if run_dir:
+        project_cfg = _read_toml(Path(run_dir) / ".codex" / "config.toml")
+        if (found := _writable_roots_from_table(project_cfg)) is not None:
+            roots = found
+    if roots is None:
+        return None
+    filtered = [r for r in roots if not _is_existing_fifo(r, run_dir)]
+    if len(filtered) == len(roots):
+        return None
+    return filtered
 
 
 def codex_git_dirs(directory):
@@ -1031,12 +1285,17 @@ def spawn_run(w, url, brief, model=None):
     last_path = run.with_suffix(".last.md")
     if not launcher:
         if runner == "codex":
+            env = claude_env(None)
+            run_dir = cfg.get("run_dir", str(w.dir))
             cmd = ["codex", "exec", "-m", model, "-c", f"model_reasoning_effort={cfg['effort']}",
                    "-c", "sandbox_workspace_write.network_access=true"]
-            for path in codex_git_dirs(cfg.get("run_dir", str(w.dir))):
+            if getattr(SOURCE, "filter_codex_fifo_roots", False) and sys.platform == "linux":
+                roots = codex_filtered_writable_roots(env, run_dir)
+                if roots is not None:
+                    cmd.extend(["-c", f"sandbox_workspace_write.writable_roots={json.dumps(roots, ensure_ascii=False)}"])
+            for path in codex_git_dirs(run_dir):
                 cmd.extend(["--add-dir", path])
             cmd.extend(["--approve-for-me", "--skip-git-repo-check", "--json", "-o", str(last_path), "-"])
-            env = claude_env(None)
         else:
             cmd = ["claude", "-p", "--model", model, "--effort", cfg["effort"],
                    "--permission-mode", "auto", "--output-format", "stream-json", "--verbose"]
@@ -1297,6 +1556,8 @@ def cmd_status(a, limit=15):
                 fate = f"running for {ago(run['started'], now)[:-4]}"
             elif fate == "settled":
                 fate = f"settled {done.get('verdict', '')} at {done['at']}".replace("  ", " ")
+            elif run.get("timed_out"):
+                fate = f"timed out after {format_duration(run.get('timeout_seconds'))} at {run.get('timeout_at', 'unknown')}"
             else:
                 fate = "ended without settling"
             print(f"  started {url}: {fate}")
@@ -1311,7 +1572,25 @@ def cmd_status(a, limit=15):
             running.append(f"{url}: started {run.get('started')} ({ago(run['started'], now)}) for {run.get('reason')}{model}; "
                            f"log {log}")
         elif fate == "ended" and (kept is None or url in kept):
-            ended.append(f"{url}: run started {run['started']}{model} ended without settling; log {log}")
+            if run.get("timed_out"):
+                retry = rec.get("timeout_retry") or {}
+                retry_note = ""
+                if retry.get("until"):
+                    try:
+                        retry_until = parse_time(retry["until"])
+                    except (ValueError, TypeError):
+                        retry_until = None
+                    if retry_until and retry_until > now:
+                        retry_note = f"; retry after {retry['until']}"
+                    elif retry_until:
+                        retry_note = "; ready to retry"
+                ended.append(
+                    f"{url}: run started {run['started']}{model} timed out after "
+                    f"{format_duration(run.get('timeout_seconds'))} at {run.get('timeout_at', 'unknown')}"
+                    f"{retry_note}; log {log}"
+                )
+            else:
+                ended.append(f"{url}: run started {run['started']}{model} ended without settling; log {log}")
         elif fate == "settled":
             settled.append((done["at"], f"{url}: {done.get('verdict', 'settled')} at {done[SOURCE.version_field][:12]}, {done['at']}"
                             + (", recheck pending" if rec.get("recheck") else "")))
@@ -1487,6 +1766,8 @@ def notify_watch(w, message):
 
 class CommandSource:
     listed_slots_only = False
+    local_run_timeout = None
+    filter_codex_fifo_roots = False
     version_field = "fingerprint"
     noun = "items"
 
@@ -1621,6 +1902,7 @@ def cmd_recheck(a):
         rec = w.prs.setdefault(a.key, {})
         rec.setdefault("recheck", []).append(a.reason)
         rec.pop("attempts", None)
+        rec.pop("timeout_retry", None)
         w.save()
         w.log(f"{a.key}: recheck queued ({a.reason})")
     print(f"recheck queued for {a.key}")
