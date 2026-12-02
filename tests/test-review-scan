@@ -2412,6 +2412,11 @@ class RunHistory(Base):
 
 
 class LocalRunTimeoutAndBackoff(Base):
+    COLLIDING_PRS = (
+        "https://github.com/acme/tools-api/pull/7",
+        "https://github.com/acme-tools/api/pull/7",
+    )
+
     def setUp(self):
         super().setUp()
         self.now = rs.parse_time("2026-10-23T12:00:00Z")
@@ -2740,8 +2745,7 @@ class LocalRunTimeoutAndBackoff(Base):
             self.assertEqual(self.spawned, [])
 
     def test_slug_collision_and_legacy_record_never_signal_other_attempt(self):
-        url1 = "https://github.com/acme/tools-api/pull/7"
-        url2 = "https://github.com/acme-tools/api/pull/7"
+        url1, url2 = self.COLLIDING_PRS
         self.cli("init", self.watch, "--target", "acme/tools-api", "--target", "acme-tools/api",
                  "--own", "review-bot", "--reviewer-model", "sonnet", "--max-parallel", "2")
         w = rs.Watch(self.watch).load()
@@ -2787,6 +2791,63 @@ class LocalRunTimeoutAndBackoff(Base):
         self.assertEqual(code, 0)
         self.assertTrue(pidfile.exists())
         self.assertEqual(rs.our_pid(pidfile), p2.pid)
+
+    def test_owed_historical_pr_waits_for_live_or_stopping_slug_owner(self):
+        historical, owner = self.COLLIDING_PRS
+        self.cli("init", self.watch, "--target", "acme/tools-api", "--target", "acme-tools/api",
+                 "--target", "acme/app", "--own", "review-bot", "--max-parallel", "2")
+        self.listing.update({"acme/tools-api": [row(historical, head=B)],
+                             "acme-tools/api": [row(owner)], "acme/app": [row(PR1)]})
+        w = rs.Watch(self.watch).load()
+        self.assertEqual(w.slug(historical), w.slug(owner))
+        pidfile = w.runs / f"{w.slug(owner)}.pid"
+        queued_at = "2026-10-23T11:10:00Z"
+        w.prs[historical] = {
+            "queued_at": queued_at,
+            "last_run": {"started": "2026-10-23T11:00:00Z", "pid": 4241, "pid_start": "old", "head": A},
+            "settled": {"head": A, "updated": RECENT, "at": "2026-10-23T11:05:00Z", "verdict": "approved"},
+        }
+        w.prs[owner] = {"last_run": {"started": rs.iso(self.now), "pid": 4242, "pid_start": "live", "head": A}}
+        for stopping in (False, True):
+            with self.subTest(stopping=stopping):
+                if stopping:
+                    pidfile.unlink()
+                    w.prs[owner]["timeout_stopping"] = {"pgid": 4242}
+                else:
+                    pidfile.write_text("4242 live")
+                w.save()
+                self.spawned.clear()
+                with patch.object(rs.engine, "proc_start", return_value=None if stopping else "live"), \
+                     patch.object(rs.engine, "pgid_alive", side_effect=lambda pgid: pgid == 4242), \
+                     patch.object(rs.os, "waitpid", side_effect=ChildProcessError), \
+                     patch.object(rs.engine, "stop_local_run", side_effect=AssertionError("must not signal owner")):
+                    self.assertFalse(w.running(historical))
+                    self.assertTrue(w.running(owner))
+                    code, out = self.cli("tick", self.watch)
+                self.assertEqual(code, 0)
+                self.assertEqual([url for url, _ in self.spawned], [PR1])
+                self.assertIn("waiting for the shared run path", out)
+                self.assertEqual(self.prs()[historical], w.prs[historical])
+                self.assertEqual(self.prs()[owner], w.prs[owner])
+                if not stopping:
+                    self.assertEqual(pidfile.read_text(), "4242 live")
+
+    def test_same_tick_reserves_slug_even_if_first_launch_leaves_no_pidfile(self):
+        first, second = self.COLLIDING_PRS
+        self.cli("init", self.watch, "--target", "acme/tools-api", "--target", "acme-tools/api",
+                 "--target", "acme/app", "--own", "review-bot", "--max-parallel", "2")
+        self.listing.update({"acme/tools-api": [row(first)], "acme-tools/api": [row(second)],
+                             "acme/app": [row(PR1)]})
+        w = rs.Watch(self.watch).load()
+        self.assertEqual(w.slug(first), w.slug(second))
+        self.assertFalse((w.runs / f"{w.slug(first)}.pid").exists())
+
+        code, out = self.cli("tick", self.watch)
+
+        self.assertEqual(code, 0)
+        self.assertEqual([url for url, _ in self.spawned], [first, PR1])
+        self.assertIn("waiting for the shared run path", out)
+        self.assertEqual(self.prs()[second], {"queued_at": rs.iso(self.now)})
 
     def test_wrapper_exit_with_surviving_group_reserves_slot_then_finalizes_when_group_exits(self):
         self.cli("init", self.watch, "--target", "acme/app", "--own", "review-bot",

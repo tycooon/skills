@@ -792,6 +792,14 @@ def tick(w, a, spawn):
     started, not_started, waiting, started_urls = 0, [], [], []
     blocked = {}
     size = cfg.get("max_items_per_run", 1)
+    local_reviews = not (cfg.get("source_cmd") or cfg.get("launcher"))
+    reserved_slugs = set()
+    if local_reviews:
+        reserved_slugs = {
+            w.slug((rec.get("last_run") or {}).get("run_key", key))
+            for key, rec in w.prs.items()
+            if not key.startswith("_") and isinstance(rec, dict) and w.stopping_alive(rec)
+        }
     for offset in range(0, len(owed), size):
         batch = owed[offset:offset + size]
         if account_wait:
@@ -805,6 +813,14 @@ def tick(w, a, spawn):
                 waiting.append([key, reason])
             continue
         key = batch[0][0]
+        if local_reviews:
+            # PR ownership does not make a shared pidfile safe to overwrite.
+            slug = w.slug(key)
+            if slug in reserved_slugs or our_pid(w.runs / f"{slug}.pid") is not None:
+                reason = batch[0][2]
+                accounting.append(f"{key}: owed ({reason}), waiting for the shared run path")
+                waiting.append([key, reason])
+                continue
         try:
             for item in batch:
                 SOURCE.preflight(w, item[1])
@@ -832,6 +848,8 @@ def tick(w, a, spawn):
             for k, _, reason, _ in batch:
                 accounting.append(f"{k}: owed ({reason}), run FAILED to start ({e})")
             continue
+        if local_reviews:
+            reserved_slugs.add(slug)
         spawn_info = getattr(w, "last_local_spawn", None) or {}
         spawned_at = spawn_info.get("spawned_at") or iso(now_utc())
         for k, row, reason, attempt in batch:
