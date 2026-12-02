@@ -2218,7 +2218,7 @@ class WorkflowTriggerProof(unittest.TestCase):
     def run_with_gh(self, prs, workflow_files, pr_files, *, args=(), runs=0, status_hint=None,
                     workflow_states=None, merge_fake=None,
                     base_workflow_files=_SAME_AS_HEAD, ref_workflow_files=None,
-                    extra_entries=(), workflow_count=None, recent_checks=0):
+                    extra_entries=(), workflow_count=None, recent_checks=0, head_runs=None):
         fake = FakeGh([], workflow_files=workflow_files, base_workflow_files=base_workflow_files,
                       ref_workflow_files=ref_workflow_files, pr_files=pr_files,
                       workflow_states=workflow_states, extra_entries=extra_entries)
@@ -2249,7 +2249,11 @@ class WorkflowTriggerProof(unittest.TestCase):
             w.workflow_count = lambda *_: len(workflow_files) if workflow_files is not None else 1
         w.recent_checks = (lambda *_: recent_checks()) if callable(recent_checks) else (lambda *_: recent_checks)
         w.workflow_runs = lambda *_: runs() if callable(runs) else runs
-        w.head_runs = lambda *_: ([], [], w.ts("2026-10-15T09:00:00Z"))
+        head_iter = iter(head_runs) if isinstance(head_runs, list) else None
+        w.head_runs = (
+            (lambda *_: next(head_iter)) if head_iter is not None
+            else (head_runs if callable(head_runs) else (lambda *_: ([], [], w.ts("2026-10-15T09:00:00Z"))))
+        )
         w.gh = gh_dispatch
         w.github_actions_status = status_hint if callable(status_hint) else (lambda: status_hint)
         try:
@@ -2817,9 +2821,10 @@ class WorkflowTriggerProof(unittest.TestCase):
         )
         self.assertEqual(code, 19, out)
         self.assertIn(
-            "no workflow run, and the head is exempt only because its files match no path filter; check by hand and re-arm with --no-ci",
+            "no workflow run, and the head is exempt only by path filters, which cannot rule out a late fallback run; re-arm the same waiter to wait for a run or get the owner's explicit waiver (--no-ci) for this head",
             out,
         )
+        self.assertNotIn("check by hand", out)
         self.assertGreaterEqual(sum(waits), w.CI_SETTLE)
         self.assertLess(sum(waits), w.CI_MISSING_LIMIT)
         self.assertEqual(mf.merge_calls, [])
@@ -2884,6 +2889,97 @@ class WorkflowTriggerProof(unittest.TestCase):
         self.assertIn("merge refused:", out)
         self.assertIn("match no path filter", out)
         self.assertEqual(mf.merge_calls, [])
+
+    def test_merge_no_ci_waives_missing_ci_not_present_runs_or_checks(self):
+        merged = ready_pr(state="MERGED", mergeCommit={"oid": "9" * 40})
+        unchecked = self.unchecked_pr()
+        pending_check_pr = self.unchecked_pr()
+        pending_check_pr["commits"]["nodes"][0]["commit"]["statusCheckRollup"] = {
+            "contexts": {"nodes": [check("ci", status="IN_PROGRESS", conclusion=None)]},
+        }
+        failed_check_pr = self.unchecked_pr()
+        failed_check_pr["commits"]["nodes"][0]["commit"]["statusCheckRollup"] = {
+            "contexts": {"nodes": [check("ci", conclusion="FAILURE")]},
+        }
+
+        # 1. Pending run on initial read + --merge --no-ci -> waits (never merges while active),
+        #    then merges once the run finishes.
+        mf = MergeFake()
+        code, out, _, waits, _ = self.run_with_gh(
+            [unchecked, unchecked, unchecked, merged],
+            {}, [],
+            args=["--merge", "--no-ci"],
+            head_runs=[(["CI"], [], None), ([], [], None), ([], [], None)],
+            merge_fake=mf,
+        )
+        self.assertEqual(code, 10, out)
+        self.assertEqual(len(mf.merge_calls), 1)
+        self.assertEqual(len(waits), 1)
+
+        # 2. Pending run appears on the --merge recheck + --merge --no-ci -> refused (exit 17), no merge.
+        mf = MergeFake()
+        code, out, _, _, _ = self.run_with_gh(
+            [unchecked, unchecked],
+            {}, [],
+            args=["--merge", "--no-ci"],
+            head_runs=[([], [], None), (["CI"], [], None)],
+            merge_fake=mf,
+        )
+        self.assertEqual(code, 17, out)
+        self.assertIn("CI still active or not green: CI", out)
+        self.assertEqual(mf.merge_calls, [])
+
+        # 3. Failed run + --merge --no-ci -> exits 16 (ci failed), no merge.
+        mf = MergeFake()
+        code, out, _, _, _ = self.run_with_gh(
+            [unchecked],
+            {}, [],
+            args=["--merge", "--no-ci"],
+            head_runs=[([], ["CI=failure"], None)],
+            merge_fake=mf,
+        )
+        self.assertEqual(code, 16, out)
+        self.assertIn("ci failed:", out)
+        self.assertEqual(mf.merge_calls, [])
+
+        # 4. Pending check appears on --merge recheck + --merge --no-ci -> refused (exit 17), no merge.
+        mf = MergeFake()
+        code, out, _, _, _ = self.run_with_gh(
+            [unchecked, pending_check_pr],
+            {}, [],
+            args=["--merge", "--no-ci"],
+            head_runs=[([], [], None)],
+            merge_fake=mf,
+        )
+        self.assertEqual(code, 17, out)
+        self.assertIn("checks not green: ci=IN_PROGRESS", out)
+        self.assertEqual(mf.merge_calls, [])
+
+        # 5. Failed check on initial read + --merge --no-ci -> exits 16 (ci failed), no merge.
+        mf = MergeFake()
+        code, out, _, _, _ = self.run_with_gh(
+            [failed_check_pr],
+            {}, [],
+            args=["--merge", "--no-ci"],
+            head_runs=[([], [], None)],
+            merge_fake=mf,
+        )
+        self.assertEqual(code, 16, out)
+        self.assertIn("ci failed:", out)
+        self.assertEqual(mf.merge_calls, [])
+
+        # 6. No run and no check + --merge --no-ci -> merges immediately (exit 10).
+        mf = MergeFake()
+        code, out, _, waits, _ = self.run_with_gh(
+            [unchecked, unchecked, merged],
+            {}, [],
+            args=["--merge", "--no-ci"],
+            head_runs=[([], [], None), ([], [], None)],
+            merge_fake=mf,
+        )
+        self.assertEqual(code, 10, out)
+        self.assertEqual(len(mf.merge_calls), 1)
+        self.assertEqual(waits, [])
 
 
 if __name__ == "__main__":
