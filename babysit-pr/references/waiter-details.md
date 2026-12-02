@@ -1,5 +1,7 @@
 # Background Waiter Details (`wait-pr-ready`)
 
+Choose `--after` only from an activity mark printed by a previous waiter exit or the time of your own PR read, never a typed future time. `--refused` takes only the mark an exit 0 printed for a ready your recheck turned down; a read time there would hold an already-ready PR until something on it moves. A later mark hides activity you have not read. The waiter rejects a mark more than 60 seconds ahead of startup UTC before reading the PR; the allowance covers small clock differences.
+
 | Exit | Reason | Next |
 |---|---|---|
 | 0 | the four conditions of *When to stop* hold on the head, the approval matched as *What counts as an approval* describes, base-sync included; the line ends with the PR's activity mark | run a round: it rechecks fresh host state and stops, or hands to release. If the recheck disagrees (a keyword the waiter read as a go-signal, a host merge block), re-arm with `--refused <that mark>`, so the waiter reports ready again only after something on the PR moves. `--after` never holds back a ready: a PR already ready when the waiter starts exits 0 at once |

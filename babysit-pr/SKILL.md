@@ -66,24 +66,11 @@ For `WatchPullRequest`, the host app must be running and the machine awake. Its 
 
 ### Background waiter
 
-Use this transport when neither `WatchPullRequest` nor `subscribe_pr_activity` is available and the runtime can run a background command that resumes the session when it exits (Claude Code's `run_in_background` or Antigravity's background `run_command`), for a GitHub PR or a GitLab MR, with Auto-fix on or off. It reads the PR without a model and wakes the session only for something a round acts on: readiness, findings, a conflict, a CI failure, or a new head. Keep `transport: waiter` in the state file.
+Use this transport when neither `WatchPullRequest` nor `subscribe_pr_activity` is available and the runtime can run a background command that resumes the session when it exits (Claude Code's `run_in_background`), for a GitHub PR or a GitLab MR, with Auto-fix on or off. It reads the PR without a model and wakes the session only for something a round acts on: readiness, findings, a conflict, a CI failure, or a new head. Where Auto-fix is on, it also wakes the session with a `<ci-monitor-event>` for a CI failure, a merge conflict or review comments, and each such event runs one address-pr pass as a round; green CI and an approval produce no event, which is the gap the waiter fills there. Keep `transport: waiter` in the state file.
 
-The waiter is `~/.claude/bin/wait-pr-ready <canonical PR URL> --head <head sha>`, installed by this repo's `bin/setup`. Run it as one background shell command (`run_in_background`). It polls with backoff (1m, 1m, then every 2m) and exits with a one-line reason:
+The waiter is `~/.claude/bin/wait-pr-ready <canonical PR URL> --head <head sha>`, installed by this repo's `bin/setup`. Run it as one background shell command (`run_in_background`). It polls with backoff (1m, 1m, then every 2m) and exits: `0` when all four conditions hold on the head (recheck host state; pass `--refused <mark>` only if recheck disagrees), `10`/`11` on merged/closed, `12` when the head moves, `13` after ~4h quiet, `14` on open threads/findings (`--until-review` also exits on covering approval), `15` on conflict (`--known-conflict`), `16` on CI failure, `17`/`18` on `--merge` refusal/unconfirmed timeout (never run bare `gh pr merge`/`glab mr merge`), and `2`/other on hard error.
 
-| Exit | Reason | Next |
-|---|---|---|
-| 0 | All four conditions hold on the head (including base-sync/answered-findings coverage); ends with activity mark | Recheck fresh host state and stop (or hand to release); if host disagrees, re-arm with `--refused <mark>` |
-| 10 / 11 | Merged / closed | Run the merged-or-closed stop |
-| 12 | Head moved | Arm a waiter for the new head unless one already watches it |
-| 13 | ~4 hours with no activity on the PR | Run the quiet stop |
-| 14 | Open thread awaits author (newer than `--after`) or new findings landed (`--until-review` also exits on covering approval) | Run an address-pr round; re-arm left-open threads with `--after <mark>` or pass `--reviewer`/`--human-reviewer` if needed |
-| 15 | Head conflicts with base | Run an address-pr round to resolve; if unresolved, record `knownConflictHead` and re-arm with `--known-conflict` |
-| 16 | Check/pipeline failed on the head (newer than `--after`) | Run an address-pr round to fix or retry; if unchanged, re-arm with `--after <mark>` |
-| 17 | `--merge` refused (PR changed, `[RFC]` without `--merge-rfc`, or host block); never retried | Never run bare `gh pr merge`/`glab mr merge`; inspect reason and return to round or wait with `--refused <mark>` |
-| 18 | `--merge` sent but merge confirmation timed out (merge queue / async merge) | Read PR on host (`MERGED` → stop; still open → wait); never merge again |
-| 2 / other | Usage error, 6 consecutive read failures, or script error | Hard-error stop |
-
-End every round by ensuring one waiter is running for the current head (stop any previous waiter task first; never schedule `ScheduleWakeup`, `CronCreate`, or a backup heartbeat alongside it). Always take `--after` from a printed waiter mark or your own PR-read timestamp (never a future typed time). Read [references/waiter-details.md](references/waiter-details.md) for `--merge` / `--merge-rfc` delivery behavior, `--no-ci` / `--reviewer` / Actions-run rollup rules, Auto-fix coexistence, and GitLab MR checks.
+End every round by ensuring one waiter is running for the current head (stop any previous waiter task first; never schedule `ScheduleWakeup`, `CronCreate`, or a backup heartbeat alongside it). Always take `--after` from a printed waiter mark or your own PR-read timestamp and `--refused` only from an exit-0 mark (never a future typed time). Read [references/waiter-details.md](references/waiter-details.md) for the full exit-code contract, `--merge`/`--merge-rfc` delivery behavior, `--no-ci`/`--reviewer`/Actions-run rollup rules, Auto-fix coexistence, and GitLab MR checks.
 
 ### Never claim a wait you haven't armed
 
