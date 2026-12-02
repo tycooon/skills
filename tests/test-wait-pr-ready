@@ -2216,8 +2216,9 @@ class WorkflowTriggerProof(unittest.TestCase):
         )
 
     def run_with_gh(self, prs, workflow_files, pr_files, *, args=(), runs=0, status_hint=None,
-                    workflow_states=None, merge_fake=None, base_workflow_files=_SAME_AS_HEAD,
-                    ref_workflow_files=None, extra_entries=(), workflow_count=None, recent_checks=0):
+                    actions_health=_SAME_AS_HEAD, workflow_states=None, merge_fake=None,
+                    base_workflow_files=_SAME_AS_HEAD, ref_workflow_files=None,
+                    extra_entries=(), workflow_count=None, recent_checks=0):
         fake = FakeGh([], workflow_files=workflow_files, base_workflow_files=base_workflow_files,
                       ref_workflow_files=ref_workflow_files, pr_files=pr_files,
                       workflow_states=workflow_states, extra_entries=extra_entries)
@@ -2239,22 +2240,28 @@ class WorkflowTriggerProof(unittest.TestCase):
                 return merge_fake(cmd, stdin)
             return fake(cmd, stdin)
 
-        originals = (w.read_pr, w.workflow_count, w.recent_checks, w.workflow_runs, w.head_runs, w.gh, w.github_actions_status)
+        originals = (w.read_pr, w.workflow_count, w.recent_checks, w.workflow_runs, w.head_runs,
+                     w.gh, w.github_actions_status, w.github_actions_component_status)
         w.read_pr = read_pr
         if workflow_count is not None:
             w.workflow_count = lambda *_: workflow_count
         else:
             w.workflow_count = lambda *_: len(workflow_files) if workflow_files is not None else 1
-        w.recent_checks = lambda *_: recent_checks
+        w.recent_checks = (lambda *_: recent_checks()) if callable(recent_checks) else (lambda *_: recent_checks)
         w.workflow_runs = lambda *_: runs() if callable(runs) else runs
         w.head_runs = lambda *_: ([], [], w.ts("2026-10-15T09:00:00Z"))
         w.gh = gh_dispatch
         w.github_actions_status = status_hint if callable(status_hint) else (lambda: status_hint)
+        if actions_health is not _SAME_AS_HEAD:
+            w.github_actions_component_status = actions_health if callable(actions_health) else (lambda: actions_health)
+        elif status_hint is not w.github_actions_status:
+            w.github_actions_component_status = lambda: "operational"
         try:
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(stderr):
                 code = w.main([URL, *args], now=lambda: clock[0], sleep=sleep)
         finally:
-            w.read_pr, w.workflow_count, w.recent_checks, w.workflow_runs, w.head_runs, w.gh, w.github_actions_status = originals
+            (w.read_pr, w.workflow_count, w.recent_checks, w.workflow_runs, w.head_runs,
+             w.gh, w.github_actions_status, w.github_actions_component_status) = originals
         return code, out.getvalue(), stderr.getvalue(), waits, fake
 
     def test_unfiltered_pull_request_waits_then_exits_19_and_never_merges(self):
@@ -2673,17 +2680,12 @@ class WorkflowTriggerProof(unittest.TestCase):
         self.assertTrue(any(f"ref={encoded}" in r for r in fake.requests), fake.requests)
 
     def test_pull_request_activity_types(self):
-        for activity in ("reopened", "ready_for_review", "labeled"):
+        for activity in ("reopened", "ready_for_review", "labeled", "closed"):
             with self.subTest(activity=activity):
                 wf = f"on:\n  pull_request:\n    types: [{activity}]\n"
                 code, out, _, _, _ = self.run_with_gh([self.unchecked_pr()] * 30, {"ci.yml": wf}, [{"filename": "a.py"}])
                 self.assertEqual(code, 19, out)
                 self.assertIn("cannot be ruled out", out)
-
-        # `closed` can never produce a run for an open, ready PR's head -> proven skip.
-        wf_closed = "on:\n  pull_request:\n    types: [closed]\n"
-        code, out, _, _, _ = self.run_with_gh([self.unchecked_pr()] * 20, {"ci.yml": wf_closed}, [{"filename": "a.py"}])
-        self.assertEqual(code, 0, out)
 
         # Non-matching branch filter still proves skip even for `reopened`.
         wf_other_branch = "on:\n  pull_request:\n    types: [reopened]\n    branches: [release/**]\n"
@@ -2708,6 +2710,20 @@ class WorkflowTriggerProof(unittest.TestCase):
         self.assertIn("triage.yml (pull_request_target: runs attach to the default-branch SHA, not head_sha)", out)
         self.assertTrue(any("contents/.github/workflows?ref=master" in r for r in fake.requests), fake.requests)
 
+        # Opposite direction: release/1 and PR head both have a target-only workflow, but default branch master
+        # does not -> pull_request_target runs only from the default branch, so proven skip (exit 0).
+        code, out, _, _, _ = self.run_with_gh(
+            [self.unchecked_pr(base="release/1", default_branch="master")] * 20,
+            {"triage.yml": "on: pull_request_target\n"},
+            [{"filename": "README.md"}],
+            ref_workflow_files={
+                HEAD: {"triage.yml": "on: pull_request_target\n"},
+                "release/1": {"triage.yml": "on: pull_request_target\n"},
+                "master": {},
+            },
+        )
+        self.assertEqual(code, 0, out)
+
         # Default branch master has pull_request only (not pull_request_target) -> proven skip on release/1.
         code, out, _, _, _ = self.run_with_gh(
             [self.unchecked_pr(base="release/1", default_branch="master")] * 20,
@@ -2721,7 +2737,8 @@ class WorkflowTriggerProof(unittest.TestCase):
         )
         self.assertEqual(code, 0, out)
 
-        # Same-repo PR changes pull_request_target to workflow_dispatch on head -> base still triggers -> unknown (19).
+        # Same-repo PR changes pull_request_target to workflow_dispatch on head -> default branch (master) still
+        # triggers pull_request_target -> exit 19.
         code, out, _, _, _ = self.run_with_gh(
             [self.unchecked_pr(base="master", default_branch="master")] * 30,
             {"triage.yml": "on: workflow_dispatch\n"},
@@ -2729,7 +2746,7 @@ class WorkflowTriggerProof(unittest.TestCase):
             base_workflow_files={"triage.yml": "on: pull_request_target\n"},
         )
         self.assertEqual(code, 19, out)
-        self.assertIn("differs between head and base", out)
+        self.assertIn("triage.yml (pull_request_target: runs attach to the default-branch SHA, not head_sha)", out)
 
     def test_merge_recheck_revalidates_proof_on_retarget_and_base_move(self):
         wf = "on:\n  pull_request:\n    branches: [main]\n"
@@ -2767,6 +2784,95 @@ class WorkflowTriggerProof(unittest.TestCase):
         self.assertEqual(code, 17, out)
         self.assertIn("merge refused:", out)
         self.assertEqual(merged2.merge_calls, [])
+
+        # Zero Actions workflows: base advances on --merge recheck to a commit carrying an external status ->
+        # recent_checks probe is refreshed for the new baseRefOid and refuses the merge (exit 17).
+        merged3 = MergeFake()
+        recent_answers = iter([0, 1])
+        prs3 = [
+            self.unchecked_pr(base="master", base_oid=old_base),
+            self.unchecked_pr(base="master", base_oid=new_base),
+        ]
+        code, out, _, _, _ = self.run_with_gh(
+            prs3,
+            None,
+            [{"filename": "README.md"}],
+            base_workflow_files=None,
+            workflow_count=0,
+            recent_checks=lambda: next(recent_answers),
+            args=["--merge"],
+            merge_fake=merged3,
+        )
+        self.assertEqual(code, 17, out)
+        self.assertIn("merge refused:", out)
+        self.assertEqual(merged3.merge_calls, [])
+
+    def test_path_only_exemption_under_merge_checks_actions_health(self):
+        path_wf = {"ci.yml": "on:\n  pull_request:\n    paths: ['src/**']\n"}
+        branch_wf = {"ci.yml": "on:\n  pull_request:\n    branches: ['release/**']\n"}
+        merged_pr = ready_pr(state="MERGED", mergeCommit={"oid": "9" * 40})
+
+        # 1. Path-only proof + --merge + operational -> merges (exit 10).
+        mf = MergeFake()
+        health_calls = [0]
+        def operational():
+            health_calls[0] += 1
+            return "operational"
+        code, out, _, _, _ = self.run_with_gh(
+            [self.unchecked_pr()] * 7 + [self.unchecked_pr(), merged_pr],
+            path_wf, [{"filename": "docs/guide.md"}],
+            args=["--merge"], merge_fake=mf, actions_health=operational,
+        )
+        self.assertEqual(code, 10, out)
+        self.assertEqual(len(mf.merge_calls), 1)
+        self.assertEqual(health_calls[0], 1)
+
+        # 2. Path-only proof + --merge + degraded -> waits then exits 19, never merges.
+        mf = MergeFake()
+        code, out, _, _, _ = self.run_with_gh(
+            [self.unchecked_pr()] * 30,
+            path_wf, [{"filename": "docs/guide.md"}],
+            args=["--merge"], merge_fake=mf, actions_health="degraded_performance",
+        )
+        self.assertEqual(code, 19, out)
+        self.assertIn("operational GitHub Actions (status: degraded_performance)", out)
+        self.assertEqual(mf.merge_calls, [])
+
+        # 3. Path-only proof + --merge + status read fails (None) -> waits then exits 19, never merges.
+        mf = MergeFake()
+        code, out, _, _, _ = self.run_with_gh(
+            [self.unchecked_pr()] * 30,
+            path_wf, [{"filename": "docs/guide.md"}],
+            args=["--merge"], merge_fake=mf, actions_health=None,
+        )
+        self.assertEqual(code, 19, out)
+        self.assertIn("operational GitHub Actions (status: unreadable)", out)
+        self.assertEqual(mf.merge_calls, [])
+
+        # 4. Branch-exclusion proof + --merge + degraded -> merges without reading status.
+        mf = MergeFake()
+        health_calls = [0]
+        def degraded():
+            health_calls[0] += 1
+            return "degraded_performance"
+        code, out, _, _, _ = self.run_with_gh(
+            [self.unchecked_pr(base="master")] * 7 + [self.unchecked_pr(base="master"), merged_pr],
+            branch_wf, [{"filename": "src/app.py"}],
+            args=["--merge"], merge_fake=mf, actions_health=degraded,
+        )
+        self.assertEqual(code, 10, out)
+        self.assertEqual(len(mf.merge_calls), 1)
+        self.assertEqual(health_calls[0], 0)
+
+        # 5. Plain wait (no --merge) + path-only proof + degraded -> exits 0 without reading status.
+        health_calls = [0]
+        code, out, _, _, _ = self.run_with_gh(
+            [self.unchecked_pr()] * 20,
+            path_wf, [{"filename": "docs/guide.md"}],
+            actions_health=degraded,
+        )
+        self.assertEqual(code, 0, out)
+        self.assertEqual(health_calls[0], 0)
 
 
 if __name__ == "__main__":

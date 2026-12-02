@@ -101,10 +101,13 @@ Options:
                     this proof; pull_request_target runs attach to the
                     default-branch SHA rather than head_sha, so a repo whose only
                     matching workflow uses pull_request_target exits 19 and needs
-                    --no-ci once verified; GitHub's internal diff-timeout fallback
-                    on path filters also cannot be observed from outside).
-                    Otherwise (including external CI with no workflows, or GitLab)
-                    it waits up to CI_MISSING_LIMIT and exits 19.
+                    --no-ci once verified; under --merge, an exemption that rests
+                    only on a path mismatch also requires GitHub's Actions status
+                    component to read operational, else it keeps waiting and exits
+                    19, while branch/event exclusions and plain waits need no
+                    status read). Otherwise (including external CI with no
+                    workflows, or GitLab) it waits up to CI_MISSING_LIMIT and
+                    exits 19.
   --reviewer LOGIN  the AI reviewer's account; its reviews count even
                     without an identity line. Repeatable. Given, only listed
                     accounts' verdicts without a role-qualified identity count.
@@ -628,9 +631,6 @@ NON_PR_HEAD_EVENTS = frozenset({
 })
 KNOWN_EVENTS = frozenset(RELEVANT_TRIGGERS) | NON_PR_HEAD_EVENTS
 PR_ALWAYS_TRIGGER_TYPES = frozenset({"opened", "synchronize"})
-# Only `closed` cannot produce a run for an open, ready PR's head; all other
-# activity types (reopened, ready_for_review, labeled, edited, ...) may have fired.
-PR_NEVER_OPEN_HEAD_TYPES = frozenset({"closed"})
 # GitHub's documented diff limits for path-filter evaluation, and Contents API directory cap.
 GH_MAX_FILTER_FILES = 3000
 GH_MAX_FILTER_COMMITS = 1000
@@ -1075,18 +1075,18 @@ def workflow_would_trigger(triggers, *, base_branch, head_branch, is_fork, chang
                            too_many_files=False, too_many_commits=False, events=None):
     """Evaluate parsed `on:` triggers for a PR head.
 
-    Returns "trigger", "skip", or ("unknown", reason).
+    Returns "trigger", "skip", "skip-path" (skipped only via a path mismatch),
+    or ("unknown", reason).
     """
     allowed_events = set(events) if events is not None else set(RELEVANT_TRIGGERS)
     unknown_reason = None
+    path_excluded = False
     try:
         for ev in ("pull_request", "pull_request_target"):
             if ev not in allowed_events or ev not in triggers:
                 continue
             cfg = triggers[ev]
             ev_types = set(cfg["types"]) if "types" in cfg else None
-            if ev_types is not None and ev_types <= PR_NEVER_OPEN_HEAD_TYPES:
-                continue
             if not _admits_branch(cfg, base_branch):
                 continue
             if "paths" in cfg or "paths-ignore" in cfg:
@@ -1100,6 +1100,7 @@ def workflow_would_trigger(triggers, *, base_branch, head_branch, is_fork, chang
                     unknown_reason = unknown_reason or "PR has no changed files to check against path filters"
                     continue
                 if not _admits_paths(cfg, changed_files):
+                    path_excluded = True
                     continue
             if ev_types is None or (ev_types & PR_ALWAYS_TRIGGER_TYPES):
                 return "trigger"
@@ -1125,7 +1126,9 @@ def workflow_would_trigger(triggers, *, base_branch, head_branch, is_fork, chang
                         return "trigger"
     except PatternError as e:
         return ("unknown", str(e))
-    return ("unknown", unknown_reason) if unknown_reason else "skip"
+    if unknown_reason:
+        return ("unknown", unknown_reason)
+    return "skip-path" if path_excluded else "skip"
 
 
 def gh_pr_changed_files(owner, name, number):
@@ -1238,25 +1241,12 @@ def gh_has_workflow_files(owner, name, number, pr, head):
         return (None, f"could not list .github/workflows: {e}", True)
 
 
-def _format_trigger_name(wf_name, triggers, *, base_branch, head_branch, is_fork, changed_files,
-                         too_many_files, too_many_commits):
-    """Annotate workflows that only trigger via pull_request_target: their runs attach to
-    the default-branch SHA rather than head_sha and are invisible to head_sha queries."""
-    non_target = workflow_would_trigger(
-        triggers, base_branch=base_branch, head_branch=head_branch, is_fork=is_fork,
-        changed_files=changed_files, too_many_files=too_many_files, too_many_commits=too_many_commits,
-        events=("pull_request", "push"),
-    )
-    if non_target != "trigger" and "pull_request_target" in triggers:
-        return f"{wf_name} (pull_request_target: runs attach to the default-branch SHA, not head_sha)"
-    return wf_name
-
-
 def gh_workflow_triggers(owner, name, number, pr, head):
     """Prove whether any active Actions workflow would trigger for this PR head.
 
     Returns (verdict, detail, retryable):
       - ("none-trigger", workflow_count_read, False)
+      - ("none-trigger-path", workflow_count_read, False)  # rested on at least one path mismatch
       - ("some-trigger", [workflow_names], False)
       - ("unknown", reason, retryable)
     """
@@ -1264,7 +1254,13 @@ def gh_workflow_triggers(owner, name, number, pr, head):
     base_branch = pr["baseRefName"]
     base_ref = pr.get("baseRefOid") or base_branch
     default_branch = pr.get("defaultBranchName")
-    default_ref = pr.get("defaultBranchOid") or default_branch
+    if default_branch:
+        default_ref = pr.get("defaultBranchOid") or default_branch
+        same_default = (default_branch == base_branch and default_ref == base_ref)
+    else:
+        default_branch = base_branch
+        default_ref = base_ref
+        same_default = True
     head_branch = pr.get("headRefName")
     commit_count = (pr.get("commits") or {}).get("totalCount")
     too_many_commits = isinstance(commit_count, int) and commit_count > GH_MAX_FILTER_COMMITS
@@ -1277,11 +1273,10 @@ def gh_workflow_triggers(owner, name, number, pr, head):
             return ("unknown", f"could not read PR files: {e}", True)
     if is_fork and (too_many or any(f.startswith(".github/workflows/") for f in changed_files)):
         return ("unknown", "fork PR modifies .github/workflows/", False)
-    check_default = bool(default_branch and default_branch != base_branch)
     try:
         base_entries = _gh_list_workflows(owner, name, base_ref)
         head_entries = base_entries if is_fork else _gh_list_workflows(owner, name, head)
-        default_entries = _gh_list_workflows(owner, name, default_ref) if check_default else {}
+        default_entries = base_entries if same_default else _gh_list_workflows(owner, name, default_ref)
     except WorkflowParseError as e:
         return ("unknown", str(e), False)
     except (RuntimeError, subprocess.SubprocessError, ValueError, KeyError, TypeError) as e:
@@ -1293,7 +1288,7 @@ def gh_workflow_triggers(owner, name, number, pr, head):
 
     base_entries = _active(base_entries)
     head_entries = base_entries if is_fork else _active(head_entries)
-    default_entries = _active(default_entries) if check_default else {}
+    default_entries = base_entries if same_default else _active(default_entries)
     all_names = sorted(set(head_entries) | set(base_entries))
     total_workflows = len(set(all_names) | set(default_entries))
     blob_cache = {}
@@ -1307,51 +1302,47 @@ def gh_workflow_triggers(owner, name, number, pr, head):
             blob_cache[sha] = raw
         return raw
 
-    def _eval_raw(raw, events=None):
+    def _eval_raw(raw, events):
         try:
             triggers = parse_workflow_on(raw)
         except WorkflowParseError as e:
-            return ("unknown", str(e)), None
-        res = workflow_would_trigger(
+            return ("unknown", str(e))
+        return workflow_would_trigger(
             triggers, base_branch=base_branch, head_branch=head_branch,
             is_fork=is_fork, changed_files=changed_files,
             too_many_files=too_many, too_many_commits=too_many_commits,
             events=events,
         )
-        return res, triggers
 
     triggering, unknowns = [], []
     seen_triggering = set()
+    used_path_skip = False
+    # pull_request and push come from the PR's head/base revisions; pull_request_target
+    # is evaluated exclusively from the default branch below.
     for wf_name in all_names:
         he = head_entries.get(wf_name)
         be = base_entries.get(wf_name)
         try:
             if is_fork:
                 raw = _read_entry(be, base_ref)
-                res, triggers = _eval_raw(raw)
+                res = _eval_raw(raw, ("pull_request", "push"))
                 if res == "trigger":
-                    label = _format_trigger_name(
-                        wf_name, triggers, base_branch=base_branch, head_branch=head_branch,
-                        is_fork=is_fork, changed_files=changed_files,
-                        too_many_files=too_many, too_many_commits=too_many_commits,
-                    )
-                    triggering.append(label)
+                    triggering.append(wf_name)
                     seen_triggering.add(wf_name)
+                elif res == "skip-path":
+                    used_path_skip = True
                 elif isinstance(res, tuple):
                     unknowns.append((wf_name, res[1]))
             elif he and be:
                 raw_head = _read_entry(he, head)
                 raw_base = _read_entry(be, base_ref)
                 if raw_head == raw_base:
-                    res, triggers = _eval_raw(raw_head)
+                    res = _eval_raw(raw_head, ("pull_request", "push"))
                     if res == "trigger":
-                        label = _format_trigger_name(
-                            wf_name, triggers, base_branch=base_branch, head_branch=head_branch,
-                            is_fork=is_fork, changed_files=changed_files,
-                            too_many_files=too_many, too_many_commits=too_many_commits,
-                        )
-                        triggering.append(label)
+                        triggering.append(wf_name)
                         seen_triggering.add(wf_name)
+                    elif res == "skip-path":
+                        used_path_skip = True
                     elif isinstance(res, tuple):
                         unknowns.append((wf_name, res[1]))
                 else:
@@ -1361,22 +1352,27 @@ def gh_workflow_triggers(owner, name, number, pr, head):
             else:
                 side, entry, side_ref = ("head", he, head) if he else ("base", be, base_ref)
                 raw = _read_entry(entry, side_ref)
-                if _eval_raw(raw)[0] != "skip":
+                res = _eval_raw(raw, ("pull_request", "push"))
+                if res == "skip-path":
+                    used_path_skip = True
+                elif res != "skip":
                     unknowns.append((wf_name, f"only on {side} and may trigger"))
         except (RuntimeError, subprocess.SubprocessError) as e:
             return ("unknown", f"could not read {wf_name}: {e}", True)
-    # GitHub runs pull_request_target workflows from the repository's default branch,
-    # even when the PR targets another base branch.
+    # GitHub runs pull_request_target exclusively from the repository's default branch.
     for wf_name, de in sorted(default_entries.items()):
         try:
             raw_default = _read_entry(de, default_ref)
-            res, _ = _eval_raw(raw_default, events=("pull_request_target",))
+            res = _eval_raw(raw_default, ("pull_request_target",))
             if res == "trigger":
                 if wf_name not in seen_triggering:
                     triggering.append(f"{wf_name} (pull_request_target: runs attach to the default-branch SHA, not head_sha)")
                     seen_triggering.add(wf_name)
+            elif res == "skip-path":
+                used_path_skip = True
             elif isinstance(res, tuple):
-                unknowns.append((wf_name, f"on default branch {default_branch}: {res[1]}"))
+                reason = res[1] if same_default else f"on default branch {default_branch}: {res[1]}"
+                unknowns.append((wf_name, reason))
         except (RuntimeError, subprocess.SubprocessError) as e:
             return ("unknown", f"could not read {wf_name} on {default_branch}: {e}", True)
     if triggering:
@@ -1384,21 +1380,27 @@ def gh_workflow_triggers(owner, name, number, pr, head):
     if unknowns:
         wf_name, reason = unknowns[0]
         return ("unknown", f"{wf_name}: {reason}", False)
-    return ("none-trigger", total_workflows, False)
+    return ("none-trigger-path" if used_path_skip else "none-trigger", total_workflows, False)
 
 
-def github_actions_status():
-    """GitHub Actions component status when not operational, else None. Never raises."""
+def github_actions_component_status():
+    """Raw status string of GitHub's Actions component, or None if unreadable. Never raises."""
     try:
         with urllib.request.urlopen(GITHUB_STATUS_URL, timeout=5) as resp:
             data = json.loads(resp.read().decode("utf-8"))
         for comp in data.get("components") or []:
             if (comp.get("name") or "").lower() == "actions":
-                status = comp.get("status") or ""
-                if status and status != "operational":
-                    return f"GitHub Actions status: {status}"
+                return comp.get("status") or None
     except Exception:
         pass
+    return None
+
+
+def github_actions_status():
+    """GitHub Actions component status hint when not operational, else None. Never raises."""
+    status = github_actions_component_status()
+    if status and status != "operational":
+        return f"GitHub Actions status: {status}"
     return None
 
 
@@ -1674,6 +1676,7 @@ def forge(url, human_reviewers=()):
             "recent_checks": lambda base: recent_checks(owner, name, base),
             "workflow_runs": lambda sha: workflow_runs(owner, name, sha),
             "workflow_triggers": lambda pr, sha: gh_workflow_triggers(owner, name, number, pr, sha),
+            "actions_health": lambda: github_actions_component_status(),
             "status_hint": lambda: github_actions_status(),
             "head_runs": lambda sha: head_runs(owner, name, sha),
             "merge": lambda head, method: gh_merge(url, head, method),
@@ -1691,6 +1694,7 @@ def forge(url, human_reviewers=()):
             "recent_checks": lambda base: gl_recent_checks(host, project, base),
             "workflow_runs": lambda sha: gl_workflow_runs(host, project, iid, sha),
             "workflow_triggers": lambda pr, sha: gl_workflow_triggers(),
+            "actions_health": lambda: "operational",
             "status_hint": lambda: None,
             # The head pipeline's own status covers what Actions runs add on GitHub.
             "head_runs": lambda sha: ([], [], None),
@@ -2157,9 +2161,10 @@ def main(argv=None, now=time.time, sleep=time.sleep):
         # or absent on head, base, and default branch.
         if state["workflows"] == 0:
             base = pr["baseRefName"]
-            if base not in state["recent_checks"]:
-                state["recent_checks"][base] = host["recent_checks"](base)
-            recent = state["recent_checks"][base]
+            recent_key = (base, pr.get("baseRefOid"))
+            if recent_key not in state["recent_checks"]:
+                state["recent_checks"][recent_key] = host["recent_checks"](base)
+            recent = state["recent_checks"][recent_key]
             if recent == 0 and checks_unreadable:
                 # A GitHub App's check, outside Actions, is invisible to this token: no workflow
                 # and no status says nothing about whether the repository has CI.
@@ -2180,7 +2185,7 @@ def main(argv=None, now=time.time, sleep=time.sleep):
         if now() - state["seen_at"].setdefault(seen_key, now()) < CI_SETTLE:
             return False
         if state["workflows"] == 0:
-            if state["recent_checks"][pr["baseRefName"]] > 0:
+            if state["recent_checks"][(pr["baseRefName"], pr.get("baseRefOid"))] > 0:
                 state["ci_missing"] = ("unknown", f"external checks exist on {pr['baseRefName']} or recent heads and cannot be proven to skip this head")
                 return False
             if has_wf_files is None:
@@ -2193,7 +2198,15 @@ def main(argv=None, now=time.time, sleep=time.sleep):
                 cached = (verdict, detail, now(), retryable)
                 state["triggers"][cache_key] = cached
             verdict, detail = cached[0], cached[1]
-            if verdict == "none-trigger":
+            if verdict in ("none-trigger", "none-trigger-path"):
+                if verdict == "none-trigger-path" and args.merge:
+                    health = host["actions_health"]()
+                    if health != "operational":
+                        state["ci_missing"] = (
+                            "unknown",
+                            f"path-filter skip under --merge requires operational GitHub Actions (status: {health or 'unreadable'})",
+                        )
+                        return False
                 unit = "workflow" if detail == 1 else "workflows"
                 return f"no CI for this head: no workflow's triggers match it ({detail} {unit} read)"
             state["ci_missing"] = (verdict, detail)
