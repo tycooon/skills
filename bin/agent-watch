@@ -568,6 +568,42 @@ def cmd_tick(a, spawn=None):
         return tick(w, a, spawn or spawn_run)
 
 
+def _parse_iso_or_none(value):
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        return parse_time(value)
+    except (ValueError, TypeError):
+        return None
+
+
+def _legacy_waiting_ages(w, now):
+    """Map legacy _tick.waiting keys to _tick.at so pre-upgrade waiters keep priority."""
+    prev_tick = w.prs.get("_tick") or {}
+    tick_at = prev_tick.get("at")
+    if _parse_iso_or_none(tick_at) is None:
+        return {}
+    ages = {}
+    for entry in prev_tick.get("waiting") or ():
+        if not isinstance(entry, list) or not entry or not isinstance(entry[0], str):
+            continue
+        key = entry[0]
+        rec = w.prs.get(key) or {}
+        if rec.get("queued_at") or w.running(key):
+            continue
+        done = rec.get("settled") or {}
+        if done.get("at") and done["at"] >= tick_at:
+            continue
+        run = rec.get("last_run") or {}
+        if run.get("started") and run["started"] >= tick_at:
+            continue
+        retry_until = _parse_iso_or_none((rec.get("timeout_retry") or {}).get("until"))
+        if retry_until and retry_until > now:
+            continue
+        ages[key] = tick_at
+    return ages
+
+
 def tick(w, a, spawn):
     cfg, now = w.config, now_utc()
     w.account_problems = []
@@ -576,6 +612,11 @@ def tick(w, a, spawn):
         examine_account_runs(w, now)
         prune_idle_runs(w, now)
         timeout_notes = enforce_local_timeouts(w, now)
+    oldest_first = bool(getattr(SOURCE, "oldest_waiting_first", False))
+    legacy_ages = _legacy_waiting_ages(w, now) if oldest_first else {}
+    if oldest_first and legacy_ages and not a.dry_run:
+        for key, at in legacy_ages.items():
+            w.prs.setdefault(key, {}).setdefault("queued_at", at)
     account_wait = accounts_waiting(w) if w.runner == "claude" and not cfg.get("launcher") else None
     listed, failed, accounting, finished = SOURCE.list(w, now)
     if timeout_notes:
@@ -583,7 +624,7 @@ def tick(w, a, spawn):
     all_unread = bool(failed) and len(failed) == len(SOURCE.targets(w))
     owed = []
     held = []
-    for key, row in listed.items():
+    for idx, (key, row) in enumerate(listed.items()):
         if a.only and key != a.only:
             continue
         rec = w.prs.setdefault(key, {})
@@ -598,16 +639,19 @@ def tick(w, a, spawn):
             timeout_retry = None
         reason = SOURCE.owed(rec, row, a.full)
         if not reason:
+            if oldest_first and not a.dry_run:
+                rec.pop("queued_at", None)
             continue
         if w.running(key):
+            if oldest_first and not a.dry_run:
+                rec.pop("queued_at", None)
             accounting.append(f"{key}: owed ({reason}), run still in flight")
             continue
         if timeout_retry and timeout_retry.get("until"):
-            try:
-                retry_until = parse_time(timeout_retry["until"])
-            except (ValueError, TypeError):
-                retry_until = None
+            retry_until = _parse_iso_or_none(timeout_retry["until"])
             if retry_until and retry_until > now:
+                if oldest_first and not a.dry_run:
+                    rec.pop("queued_at", None)
                 accounting.append(
                     f"{key}: owed ({reason}), backing off until {timeout_retry['until']} "
                     f"after timeout #{timeout_retry.get('count', 1)}"
@@ -616,13 +660,30 @@ def tick(w, a, spawn):
         attempts = rec.get("attempts", {})
         count = attempts.get("count", 0) if attempts.get("fingerprint") == version else 0
         if cfg.get("max_attempts") and count >= cfg["max_attempts"]:
+            if oldest_first and not a.dry_run:
+                rec.pop("queued_at", None)
             accounting.append(f"{key}: held after {count} attempts without settling")
             held.append(key)
             if not a.dry_run and not attempts.get("notified"):
                 notify_watch(w, f"watch {w.name}: {key} held after {count} attempts without settling")
                 attempts["notified"] = True
             continue
-        owed.append((key, row, reason, count + 1))
+        if oldest_first:
+            queued_at = rec.get("queued_at") if _parse_iso_or_none(rec.get("queued_at")) else legacy_ages.get(key) or iso(now)
+            if not a.dry_run:
+                rec["queued_at"] = queued_at
+            owed.append((_parse_iso_or_none(queued_at) or now, idx, (key, row, reason, count + 1)))
+        else:
+            owed.append((key, row, reason, count + 1))
+    if oldest_first:
+        owed.sort(key=lambda item: (item[0], item[1]))
+        owed = [item[2] for item in owed]
+        if not a.dry_run and not a.only:
+            for key, rec in w.prs.items():
+                if key.startswith("_") or not isinstance(rec, dict) or "queued_at" not in rec or key in listed:
+                    continue
+                if not any(SOURCE.covers(spec, key) for spec in failed):
+                    rec.pop("queued_at", None)
     if SOURCE.listed_slots_only:
         in_flight = sum(w.running(key) for key in listed)
     else:
@@ -689,6 +750,8 @@ def tick(w, a, spawn):
                         and not (done and done["at"] >= prev_run["started"])):
                     run["unsettled_since"] = prev_run.get("unsettled_since") or prev_run["started"]
             rec["last_run"] = run
+            if oldest_first:
+                rec.pop("queued_at", None)
             started_urls.append(k)
             accounting.append(f"{k}: started a run ({reason})")
         started += 1
@@ -770,6 +833,7 @@ def finish_settle(w, key, record, log_line, message, rechecks=()):
         if entry not in entries:
             entries.append(entry)
     rec.pop("timeout_retry", None)
+    rec.pop("queued_at", None)
     rec["settled"] = record
     w.save()
     w.log(log_line)
@@ -1783,6 +1847,7 @@ class CommandSource:
     listed_slots_only = False
     local_run_timeout = None
     filter_codex_fifo_roots = False
+    oldest_waiting_first = False
     version_field = "fingerprint"
     noun = "items"
 

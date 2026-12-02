@@ -2906,6 +2906,155 @@ class CodexLinuxFifoRoots(Base):
         self.assertNotIn("Not a directory", filtered.stderr)
 
 
+class OldestWaitingFirst(Base):
+    def setUp(self):
+        super().setUp()
+        self.now = rs.parse_time("2026-10-23T12:00:00Z")
+        rs.engine.now_utc = lambda: self.now
+        self.cli("init", self.watch, "--target", "acme/busy", "--target", "acme/quiet",
+                 "--own", "review-bot", "--reviewer-model", "sonnet", "--max-parallel", "1")
+        self.busy1 = "https://github.com/acme/busy/pull/1"
+        self.busy2 = "https://github.com/acme/busy/pull/2"
+        self.quiet1 = "https://github.com/acme/quiet/pull/1"
+        self.listing = {"acme/busy": [], "acme/quiet": []}
+
+    def advance(self, **delta):
+        self.now += rs.dt.timedelta(**delta)
+
+    def test_later_target_older_waiter_beats_earlier_target_new_work_and_keeps_age_across_push(self):
+        # Tick 1: busy#1 takes the only slot; quiet#1 queues at 12:00.
+        self.listing = {
+            "acme/busy": [row(self.busy1, head=A, updated="2026-10-23T11:00:00Z")],
+            "acme/quiet": [row(self.quiet1, head=A, updated="2026-10-23T11:55:00Z")],
+        }
+        code, _ = self.cli("tick", self.watch)
+        self.assertEqual(code, 0)
+        self.assertEqual([u for u, _ in self.spawned], [self.busy1])
+        self.assertNotIn("queued_at", self.prs()[self.busy1])
+        self.assertEqual(self.prs()[self.quiet1]["queued_at"], "2026-10-23T12:00:00Z")
+
+        # Tick 2: busy#1 is settled, quiet#1 gets a new push (head=B), and busy#2 arrives on the earlier target
+        # with an older PR updated_at (must not be used as wait age).
+        self.advance(minutes=2)
+        self.activity[self.busy1] = act(head=A, updated="2026-10-23T11:00:00Z")
+        self.cli("settle", self.watch, self.busy1, "--head", A, "--since", "2026-10-23T12:00:00Z", "--verdict", "approved")
+        self.listing = {
+            "acme/busy": [
+                row(self.busy1, head=A, updated="2026-10-23T11:00:00Z"),
+                row(self.busy2, head=A, updated="2026-10-23T08:00:00Z"),
+            ],
+            "acme/quiet": [row(self.quiet1, head=B, updated="2026-10-23T12:01:00Z")],
+        }
+        self.spawned.clear()
+        code, _ = self.cli("tick", self.watch)
+        self.assertEqual(code, 0)
+        self.assertEqual([u for u, _ in self.spawned], [self.quiet1])
+        state = self.prs()
+        self.assertNotIn("queued_at", state[self.quiet1])
+        self.assertEqual(state[self.busy2]["queued_at"], "2026-10-23T12:02:00Z")
+
+    def test_successful_start_clears_age_failed_start_keeps_age_and_running_or_backoff_cannot_reserve(self):
+        # Seed quiet#1 waiting at 12:00 and busy#1 waiting at 12:01; busy#2 fails to start at 11:59 and keeps age.
+        w = rs.Watch(self.watch).load()
+        w.prs[self.busy2] = {"queued_at": "2026-10-23T11:59:00Z"}
+        w.prs[self.quiet1] = {"queued_at": "2026-10-23T12:00:00Z"}
+        w.prs[self.busy1] = {"queued_at": "2026-10-23T11:58:00Z",
+                             "timeout_retry": {"head": A, "count": 1, "until": "2026-10-23T12:05:00Z", "last_at": "2026-10-23T12:00:00Z"}}
+        w.save()
+        self.listing = {
+            "acme/busy": [row(self.busy1, head=A), row(self.busy2, head=A)],
+            "acme/quiet": [row(self.quiet1, head=A)],
+        }
+        def fail_busy2(w_, url, brief, model=None):
+            if url == self.busy2:
+                raise rs.ScanError("spawn boom")
+            self.spawned.append((url, brief))
+        code, _ = self.cli("tick", self.watch, spawn=fail_busy2)
+        self.assertEqual(code, 5)
+        # busy#1 was in backoff so its queued_at was cleared; busy#2 failed to start so it keeps 11:59;
+        # quiet#1 started and gave up its queued_at.
+        self.assertEqual([u for u, _ in self.spawned], [self.quiet1])
+        state = self.prs()
+        self.assertNotIn("queued_at", state[self.busy1])
+        self.assertEqual(state[self.busy2]["queued_at"], "2026-10-23T11:59:00Z")
+        self.assertNotIn("queued_at", state[self.quiet1])
+
+        # New debt on quiet#1 after its successful start gets a fresh 12:02 age and loses to busy#2 (11:59).
+        self.advance(minutes=2)
+        self.listing = {
+            "acme/busy": [row(self.busy2, head=A)],
+            "acme/quiet": [row(self.quiet1, head=B, updated="2026-10-23T12:02:00Z")],
+        }
+        self.spawned.clear()
+        code, _ = self.cli("tick", self.watch)
+        self.assertEqual(code, 0)
+        self.assertEqual([u for u, _ in self.spawned], [self.busy2])
+        self.assertEqual(self.prs()[self.quiet1]["queued_at"], "2026-10-23T12:02:00Z")
+
+    def test_dry_run_paused_only_unread_and_confirmed_removal_state_safety(self):
+        w = rs.Watch(self.watch).load()
+        w.prs[self.quiet1] = {"queued_at": "2026-10-23T11:50:00Z"}
+        w.prs[self.busy1] = {"queued_at": "2026-10-23T11:55:00Z"}
+        w.save()
+        self.listing = {
+            "acme/busy": [row(self.busy2, head=A)],
+            "acme/quiet": [row(self.quiet1, head=A)],
+        }
+
+        # Dry run previews oldest-waiting-first order without mutating state.
+        code, out = self.cli("tick", self.watch, "--dry-run")
+        self.assertEqual(code, 0)
+        self.assertIn(f"{self.quiet1}: would start a run", out)
+        self.assertIn(f"{self.busy2}: would start a run", out)
+        self.assertLess(out.index(self.quiet1), out.index(self.busy2))
+        self.assertEqual(self.prs()[self.quiet1]["queued_at"], "2026-10-23T11:50:00Z")
+        self.assertEqual(self.prs()[self.busy1]["queued_at"], "2026-10-23T11:55:00Z")
+        self.assertNotIn(self.busy2, self.prs())
+
+        # Paused watch keeps queued_at untouched.
+        self.cli("pause", self.watch)
+        self.assertEqual(self.cli("tick", self.watch)[0], 0)
+        self.assertEqual(self.prs()[self.quiet1]["queued_at"], "2026-10-23T11:50:00Z")
+        self.cli("resume", self.watch)
+
+        # --only tick preserves other PRs' queued_at.
+        self.spawned.clear()
+        self.assertEqual(self.cli("tick", self.watch, "--only", self.busy2)[0], 0)
+        self.assertEqual([u for u, _ in self.spawned], [self.busy2])
+        self.assertEqual(self.prs()[self.quiet1]["queued_at"], "2026-10-23T11:50:00Z")
+        self.assertEqual(self.prs()[self.busy1]["queued_at"], "2026-10-23T11:55:00Z")
+
+        # Unread target preserves queued_at for PRs covered by that failed target, while confirmed removal on a
+        # healthy target (busy#1 absent from acme/busy) clears queued_at.
+        def list_with_quiet_error(spec):
+            if spec == "acme/quiet":
+                raise rs.ScanError("temporary outage")
+            return self.listing[spec]
+        self.listing["acme/busy"] = []
+        with patch.object(rs, "list_target", side_effect=list_with_quiet_error):
+            code, _ = self.cli("tick", self.watch)
+        self.assertEqual(code, 5)
+        state = self.prs()
+        self.assertEqual(state[self.quiet1]["queued_at"], "2026-10-23T11:50:00Z")
+        self.assertNotIn("queued_at", state[self.busy1])
+
+    def test_legacy_tick_waiting_seeds_queue_age_on_upgrade(self):
+        # Legacy watch state from before queued_at existed.
+        w = rs.Watch(self.watch).load()
+        w.prs["_tick"] = {"at": "2026-10-23T11:50:00Z", "kept": 2, "started": 1, "started_urls": [self.busy1],
+                          "waiting": [[self.quiet1, "never reviewed by this watch"]], "kept_urls": [self.busy1, self.quiet1]}
+        w.save()
+        self.listing = {
+            "acme/busy": [row(self.busy2, head=A)],
+            "acme/quiet": [row(self.quiet1, head=A)],
+        }
+        code, _ = self.cli("tick", self.watch)
+        self.assertEqual(code, 0)
+        self.assertEqual([u for u, _ in self.spawned], [self.quiet1])
+        self.assertNotIn("queued_at", self.prs()[self.quiet1])
+        self.assertEqual(self.prs()[self.busy2]["queued_at"], "2026-10-23T12:00:00Z")
+
+
 class Covers(unittest.TestCase):
     def test_specs(self):
         self.assertTrue(rs.covers("acme/app", PR1))

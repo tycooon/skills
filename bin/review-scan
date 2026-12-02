@@ -702,6 +702,7 @@ class PRSource:
     listed_slots_only = True
     local_run_timeout = 20 * 60
     filter_codex_fifo_roots = True
+    oldest_waiting_first = True
     version_field = "head"
     noun = "PRs"
 

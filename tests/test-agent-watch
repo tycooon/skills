@@ -1776,6 +1776,25 @@ class ClaudeAccounts(WatchCase):
             argv = popen.call_args.args[0][7:]
         self.assertFalse(any(a.startswith('sandbox_workspace_write.writable_roots=') for a in argv))
 
+    def test_generic_agent_watch_preserves_configured_list_order(self):
+        self.assertFalse(self.aw.SOURCE.oldest_waiting_first)
+        self.init('--max-parallel', '1')
+        # Tick 1: 'one' runs and 'two' waits.
+        self.settings['items'] = [item('one'), item('two')]
+        self.write()
+        self.tick()
+        self.assertEqual([k for k, _ in self.started], ['one'])
+        self.assertNotIn('queued_at', self.state().get('two', {}))
+        # Tick 2: 'one' finishes, 'zero' is listed ahead of older waiter 'two': generic agent-watch keeps list order.
+        self.alive.clear()
+        self.started.clear()
+        self.clock += self.aw.dt.timedelta(minutes=2)
+        self.settings['items'] = [item('zero'), item('two')]
+        self.write()
+        self.tick()
+        self.assertEqual([k for k, _ in self.started], ['zero'])
+        self.assertNotIn('queued_at', self.state().get('two', {}))
+
 
 if __name__ == '__main__':
     unittest.main()
