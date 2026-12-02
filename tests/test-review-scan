@@ -32,6 +32,7 @@ def load_module():
 rs = load_module()
 REAL_POSTING_LOGIN = rs.posting_login
 REAL_ACTIVITY_SINCE = rs.activity_since
+REAL_LIST_TARGET = rs.list_target
 A, B = "a" * 40, "b" * 40
 PR1 = "https://github.com/acme/app/pull/1"
 PR2 = "https://github.com/acme/app/pull/2"
@@ -330,7 +331,7 @@ class Tick(Base):
             self.activity[u] = act(head=B, updated="2026-10-23T11:50:00Z")
             self.cli("settle", self.watch, u, "--head", B, *SINCE)
         self.spawned.clear()
-        self.cli("tick", self.watch)  # search still shows the old head and time
+        self.cli("tick", self.watch)  # listing still shows the old head and time
         self.assertEqual(self.spawned, [])
 
     def test_a_run_that_fails_to_start_does_not_end_the_tick(self):
@@ -3492,6 +3493,198 @@ class OldestWaitingFirst(Base):
         self.assertEqual([u for u, _ in self.spawned], [self.quiet1])
         self.assertNotIn("queued_at", self.prs()[self.quiet1])
         self.assertEqual(self.prs()[self.busy2]["queued_at"], "2026-10-23T12:00:00Z")
+
+
+class ListTarget(unittest.TestCase):
+    def pr_node(self, url, head=A, updated=RECENT, draft=False, title="Fix bug", base="master", branch="feat",
+                author="dev", repo="acme/app", number=1):
+        return {
+            "url": url, "number": number, "title": title, "isDraft": draft,
+            "headRefOid": head, "updatedAt": updated, "state": "OPEN",
+            "baseRefName": base, "headRefName": branch,
+            "author": {"login": author} if author is not None else None,
+            "repository": {"nameWithOwner": repo},
+        }
+
+    def test_org_target_lists_open_prs_only_without_users_rest_or_search(self):
+        calls = []
+
+        def fake_graphql(query, **variables):
+            calls.append((query, variables))
+            self.assertNotIn("search(", query)
+            self.assertIn("isArchived: false", query)
+            self.assertIn("ownerAffiliations: OWNER", query)
+            self.assertEqual(variables, {"login": "acme", "after": None})
+            return {"repositoryOwner": {"repositories": {
+                "totalCount": 3,
+                "pageInfo": {"hasNextPage": False, "endCursor": None},
+                "nodes": [
+                    {
+                        "nameWithOwner": "acme/app", "isArchived": False,
+                        "pullRequests": {
+                            "totalCount": 1,
+                            "pageInfo": {"hasNextPage": False, "endCursor": None},
+                            "nodes": [self.pr_node(PR1, title="Fresh PR", updated="2026-12-02T17:29:18Z")],
+                        },
+                    },
+                    {
+                        "nameWithOwner": "acme/empty", "isArchived": False,
+                        "pullRequests": {
+                            "totalCount": 0,
+                            "pageInfo": {"hasNextPage": False, "endCursor": None},
+                            "nodes": [],
+                        },
+                    },
+                    {
+                        "nameWithOwner": "acme/old", "isArchived": True,
+                        "pullRequests": {
+                            "totalCount": 1,
+                            "pageInfo": {"hasNextPage": False, "endCursor": None},
+                            "nodes": [self.pr_node("https://github.com/acme/old/pull/9", repo="acme/old", number=9)],
+                        },
+                    },
+                ],
+            }}}
+
+        with patch.object(rs, "gh_graphql", side_effect=fake_graphql), \
+                patch.object(rs, "gh_rest", side_effect=AssertionError("unexpected REST call")):
+            rows = REAL_LIST_TARGET("acme")
+
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(rows, [rs.pr_row(PR1, A, "2026-12-02T17:29:18Z", False, "Fresh PR", "master", "feat", "dev")])
+        self.assertFalse(hasattr(rs, "SEARCH"))
+
+    def test_repo_target_pages_multiple_pr_pages(self):
+        calls = []
+
+        def fake_graphql(query, **variables):
+            calls.append((query, variables))
+            self.assertNotIn("search(", query)
+            self.assertEqual((variables["owner"], variables["name"]), ("acme", "app"))
+            if variables["after"] is None:
+                return {"repository": {"isArchived": False, "pullRequests": {
+                    "totalCount": 2,
+                    "pageInfo": {"hasNextPage": True, "endCursor": "c1"},
+                    "nodes": [self.pr_node(PR1, number=1, title="First")],
+                }}}
+            self.assertEqual(variables["after"], "c1")
+            return {"repository": {"isArchived": False, "pullRequests": {
+                "totalCount": 2,
+                "pageInfo": {"hasNextPage": False, "endCursor": "c2"},
+                "nodes": [self.pr_node(PR2, head=B, number=2, title="Second")],
+            }}}
+
+        with patch.object(rs, "gh_graphql", side_effect=fake_graphql), \
+                patch.object(rs, "gh_rest", side_effect=AssertionError("unexpected REST call")):
+            rows = REAL_LIST_TARGET("acme/app")
+
+        self.assertEqual(len(calls), 2)
+        self.assertEqual([r["url"] for r in rows], [PR1, PR2])
+        self.assertEqual([r["head"] for r in rows], [A, B])
+
+    def test_org_target_pages_repositories_and_overflowing_repo_prs(self):
+        pr3 = "https://github.com/acme/lib/pull/3"
+        calls = []
+
+        def fake_graphql(query, **variables):
+            calls.append((query, variables))
+            self.assertNotIn("search(", query)
+            if "repositoryOwner(" in query:
+                if variables["after"] is None:
+                    return {"repositoryOwner": {"repositories": {
+                        "totalCount": 2,
+                        "pageInfo": {"hasNextPage": True, "endCursor": "r1"},
+                        "nodes": [{
+                            "nameWithOwner": "acme/app", "isArchived": False,
+                            "pullRequests": {
+                                "totalCount": 2,
+                                "pageInfo": {"hasNextPage": True, "endCursor": "p1"},
+                                "nodes": [self.pr_node(PR1, number=1)],
+                            },
+                        }],
+                    }}}
+                self.assertEqual(variables["after"], "r1")
+                return {"repositoryOwner": {"repositories": {
+                    "totalCount": 2,
+                    "pageInfo": {"hasNextPage": False, "endCursor": "r2"},
+                    "nodes": [{
+                        "nameWithOwner": "acme/lib", "isArchived": False,
+                        "pullRequests": {
+                            "totalCount": 1,
+                            "pageInfo": {"hasNextPage": False, "endCursor": None},
+                            "nodes": [self.pr_node(pr3, repo="acme/lib", number=3)],
+                        },
+                    }],
+                }}}
+            self.assertEqual(variables, {"owner": "acme", "name": "app", "after": "p1"})
+            return {"repository": {"isArchived": False, "pullRequests": {
+                "totalCount": 2,
+                "pageInfo": {"hasNextPage": False, "endCursor": "p2"},
+                "nodes": [self.pr_node(PR2, head=B, number=2)],
+            }}}
+
+        with patch.object(rs, "gh_graphql", side_effect=fake_graphql), \
+                patch.object(rs, "gh_rest", side_effect=AssertionError("unexpected REST call")):
+            rows = REAL_LIST_TARGET("acme")
+
+        self.assertEqual(len(calls), 3)
+        self.assertEqual([r["url"] for r in rows], [PR1, PR2, pr3])
+
+    def test_short_reads_raise_scan_error(self):
+        repo_short = {"repository": {"isArchived": False, "pullRequests": {
+            "totalCount": 2,
+            "pageInfo": {"hasNextPage": False, "endCursor": None},
+            "nodes": [self.pr_node(PR1)],
+        }}}
+        with patch.object(rs, "gh_graphql", return_value=repo_short), \
+                self.assertRaisesRegex(rs.ScanError, "1 of 2 open PRs"):
+            REAL_LIST_TARGET("acme/app")
+
+        org_pr_short = {"repositoryOwner": {"repositories": {
+            "totalCount": 1,
+            "pageInfo": {"hasNextPage": False, "endCursor": None},
+            "nodes": [{
+                "nameWithOwner": "acme/app", "isArchived": False,
+                "pullRequests": {
+                    "totalCount": 2,
+                    "pageInfo": {"hasNextPage": False, "endCursor": None},
+                    "nodes": [self.pr_node(PR1)],
+                },
+            }],
+        }}}
+        with patch.object(rs, "gh_graphql", return_value=org_pr_short), \
+                self.assertRaisesRegex(rs.ScanError, "1 of 2 open PRs"):
+            REAL_LIST_TARGET("acme")
+
+        org_repo_short = {"repositoryOwner": {"repositories": {
+            "totalCount": 2,
+            "pageInfo": {"hasNextPage": False, "endCursor": None},
+            "nodes": [{
+                "nameWithOwner": "acme/app", "isArchived": False,
+                "pullRequests": {
+                    "totalCount": 0,
+                    "pageInfo": {"hasNextPage": False, "endCursor": None},
+                    "nodes": [],
+                },
+            }],
+        }}}
+        with patch.object(rs, "gh_graphql", return_value=org_repo_short), \
+                self.assertRaisesRegex(rs.ScanError, "1 of 2 repositories"):
+            REAL_LIST_TARGET("acme")
+
+    def test_archived_or_missing_targets(self):
+        archived = {"repository": {"isArchived": True, "pullRequests": {
+            "totalCount": 1, "pageInfo": {"hasNextPage": False, "endCursor": None},
+            "nodes": [self.pr_node(PR1)],
+        }}}
+        with patch.object(rs, "gh_graphql", return_value=archived):
+            self.assertEqual(REAL_LIST_TARGET("acme/app"), [])
+        with patch.object(rs, "gh_graphql", return_value={"repository": None}), \
+                self.assertRaisesRegex(rs.ScanError, "repository not found"):
+            REAL_LIST_TARGET("acme/missing")
+        with patch.object(rs, "gh_graphql", return_value={"repositoryOwner": None}), \
+                self.assertRaisesRegex(rs.ScanError, "repository owner not found"):
+            REAL_LIST_TARGET("missing-org")
 
 
 class Covers(unittest.TestCase):

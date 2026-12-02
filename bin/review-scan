@@ -98,14 +98,35 @@ def __getattr__(name):
 
 GH_PR = re.compile(r"^https://github\.com/([^/]+/[^/]+)/pull/(\d+)/?$")
 GL_MR = re.compile(r"^https://([^/]+)/(.+?)/-/merge_requests/(\d+)/?$")
-SEARCH = """query($q: String!, $after: String) {
-  search(query: $q, type: ISSUE, first: 100, after: $after) {
-    issueCount
-    pageInfo { hasNextPage endCursor }
-    nodes { ... on PullRequest { url number title isDraft headRefOid updatedAt state
-      baseRefName headRefName author { login } repository { nameWithOwner } } }
-  }
-}"""
+PR_FIELDS = """url number title isDraft headRefOid updatedAt state
+  baseRefName headRefName author { login } repository { nameWithOwner }"""
+REPO_PRS = f"""query($owner: String!, $name: String!, $after: String) {{
+  repository(owner: $owner, name: $name) {{
+    isArchived
+    pullRequests(states: OPEN, first: 100, after: $after) {{
+      totalCount
+      pageInfo {{ hasNextPage endCursor }}
+      nodes {{ {PR_FIELDS} }}
+    }}
+  }}
+}}"""
+OWNER_PRS = f"""query($login: String!, $after: String) {{
+  repositoryOwner(login: $login) {{
+    repositories(first: 100, after: $after, isArchived: false, ownerAffiliations: OWNER) {{
+      totalCount
+      pageInfo {{ hasNextPage endCursor }}
+      nodes {{
+        nameWithOwner
+        isArchived
+        pullRequests(states: OPEN, first: 100) {{
+          totalCount
+          pageInfo {{ hasNextPage endCursor }}
+          nodes {{ {PR_FIELDS} }}
+        }}
+      }}
+    }}
+  }}
+}}"""
 ACTIVITY = """query($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) { pullRequest(number: $number) {
     headRefOid state updatedAt author { login }
@@ -159,6 +180,68 @@ def is_rfc(title):
     return "[rfc]" in title.casefold()
 
 
+def gh_pr_row(n):
+    return pr_row(n["url"], n["headRefOid"], n["updatedAt"], n["isDraft"], n["title"],
+                  n["baseRefName"], n["headRefName"], login(n.get("author")))
+
+
+def list_repo_prs(owner, name, spec=None, rows=None, after=None):
+    spec = spec or f"{owner}/{name}"
+    rows = [] if rows is None else list(rows)
+    while True:
+        repo = gh_graphql(REPO_PRS, owner=owner, name=name, after=after)["repository"]
+        if repo is None:
+            raise engine.ScanError(f"{spec}: repository not found")
+        if repo.get("isArchived"):
+            return []
+        prs = repo["pullRequests"]
+        rows += [gh_pr_row(n) for n in prs["nodes"] if n]
+        if not prs["pageInfo"]["hasNextPage"]:
+            if len(rows) < prs["totalCount"]:
+                raise engine.ScanError(f"{spec}: listing returned {len(rows)} of {prs['totalCount']} open PRs")
+            return rows
+        after = prs["pageInfo"]["endCursor"]
+        if not after:
+            raise engine.ScanError(f"{spec}: listing page hasNextPage without endCursor")
+
+
+def list_owner_prs(spec):
+    rows, repos_seen, after = [], 0, None
+    while True:
+        owner_data = gh_graphql(OWNER_PRS, login=spec, after=after)["repositoryOwner"]
+        if owner_data is None:
+            raise engine.ScanError(f"{spec}: repository owner not found")
+        repos = owner_data["repositories"]
+        for repo in repos["nodes"]:
+            if not repo:
+                continue
+            repos_seen += 1
+            if repo.get("isArchived"):
+                continue
+            prs = repo["pullRequests"]
+            if prs["totalCount"] == 0 and not prs["pageInfo"]["hasNextPage"]:
+                continue
+            repo_rows = [gh_pr_row(n) for n in prs["nodes"] if n]
+            if prs["pageInfo"]["hasNextPage"]:
+                cursor = prs["pageInfo"]["endCursor"]
+                if not cursor:
+                    raise engine.ScanError(f"{repo['nameWithOwner']}: listing page hasNextPage without endCursor")
+                repo_owner, repo_name = repo["nameWithOwner"].split("/", 1)
+                repo_rows = list_repo_prs(repo_owner, repo_name, spec=repo["nameWithOwner"],
+                                          rows=repo_rows, after=cursor)
+            elif len(repo_rows) < prs["totalCount"]:
+                raise engine.ScanError(
+                    f"{repo['nameWithOwner']}: listing returned {len(repo_rows)} of {prs['totalCount']} open PRs")
+            rows += repo_rows
+        if not repos["pageInfo"]["hasNextPage"]:
+            if repos_seen < repos["totalCount"]:
+                raise engine.ScanError(f"{spec}: listing returned {repos_seen} of {repos['totalCount']} repositories")
+            return rows
+        after = repos["pageInfo"]["endCursor"]
+        if not after:
+            raise engine.ScanError(f"{spec}: listing page hasNextPage without endCursor")
+
+
 def list_target(spec):
     """Every open PR of one target, as pr_row dicts. Raises ScanError when unreadable."""
     m = GH_PR.match(spec)
@@ -179,19 +262,9 @@ def list_target(spec):
             api = f"groups/{urllib.parse.quote(path, safe='')}/merge_requests?state=opened&include_subgroups=true"
         return [gl_row(mr) for mr in glab_paged(host, api)]
     if "/" in spec:
-        qualifier = f"repo:{spec}"
-    else:  # search wants org: for an organisation and user: for a personal account
-        qualifier = ("org:" if gh_rest(f"users/{spec}").get("type") == "Organization" else "user:") + spec
-    rows, after = [], None
-    while True:
-        res = gh_graphql(SEARCH, q=f"is:pr is:open archived:false {qualifier}", after=after)["search"]
-        rows += [pr_row(n["url"], n["headRefOid"], n["updatedAt"], n["isDraft"], n["title"], n["baseRefName"],
-                        n["headRefName"], (n.get("author") or {}).get("login")) for n in res["nodes"] if n]
-        if not res["pageInfo"]["hasNextPage"]:
-            if len(rows) < res["issueCount"]:
-                raise engine.ScanError(f"{spec}: search returned {len(rows)} of {res['issueCount']} open PRs")
-            return rows
-        after = res["pageInfo"]["endCursor"]
+        owner, name = spec.split("/", 1)
+        return list_repo_prs(owner, name, spec=spec)
+    return list_owner_prs(spec)
 
 
 def gl_row(mr, named=False):
@@ -294,7 +367,7 @@ def owed_reason(rec, row, full):
         return "recheck: " + "; ".join(rec["recheck"])
     s = rec["settled"]
     listed, settled = engine.parse_time(row["updated"]), engine.parse_time(s["updated"])
-    if listed < settled:  # a listing older than the settle (search lags): nothing it says is news
+    if listed < settled:  # a listing older than the settle (stale read or concurrent settle): nothing it says is news
         return None
     if s["head"] != row["head"]:
         return f"new head {row['head'][:12]} (settled at {s['head'][:12]})"
