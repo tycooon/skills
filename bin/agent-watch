@@ -506,6 +506,9 @@ class Watch:
         file_pid, file_start, owner = read_pidfile(pidfile)
         if owner not in (None, url):
             return False
+        if (file_pid is not None and owner is None and not run
+                and not (self.config.get("source_cmd") or self.config.get("launcher"))):
+            return False
         if (file_pid is not None and isinstance(run.get("pid"), int) and not isinstance(run.get("pid"), bool)
                 and run.get("pid_start") and (file_pid, file_start) != (run["pid"], run["pid_start"])):
             return False

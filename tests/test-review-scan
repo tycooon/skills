@@ -2865,23 +2865,34 @@ class LocalRunTimeoutAndBackoff(Base):
         self.listing.update({"acme/tools-api": [row(owner)], "acme-tools/api": [row(waiting)],
                              "acme/app": [row(PR1)]})
         w = rs.Watch(self.watch).load()
+        pidfile = w.runs / f"{w.slug(owner)}.pid"
         queued_at = "2026-10-23T11:10:00Z"
-        w.prs[waiting] = {"queued_at": queued_at}
-        w.save()
-        with patch.object(rs.engine, "proc_start", return_value="owner-start"):
-            with patch.object(rs.subprocess, "Popen", return_value=argparse.Namespace(pid=4242)), \
-                 patch.object(rs.shutil, "which", return_value="/bin/claude"), \
-                 patch.object(rs.engine, "claude_logged_in", return_value=True):
-                self.assertEqual(self.cli("tick", self.watch, "--only", owner, spawn=rs.spawn_run)[0], 0)
-            w.load()
-            self.assertTrue(w.running(owner))
-            self.assertFalse(w.running(waiting))
-            self.assertEqual(w.active_run_count(), 1)
-            code, out = self.cli("tick", self.watch)
-        self.assertEqual(code, 0)
-        self.assertEqual([url for url, _ in self.spawned], [PR1])
-        self.assertIn("waiting for the shared run path", out)
-        self.assertEqual(self.prs()[waiting], {"queued_at": queued_at})
+        for legacy in (False, True):
+            with self.subTest(legacy=legacy):
+                self.spawned.clear()
+                pidfile.unlink(missing_ok=True)
+                w.prs = {waiting: {"queued_at": queued_at}}
+                if legacy:
+                    w.prs[owner] = {"last_run": {"started": rs.iso(self.now), "head": A}}
+                    pidfile.write_text("4242 owner-start")
+                w.save()
+                with patch.object(rs.engine, "proc_start", return_value="owner-start"):
+                    if not legacy:
+                        with patch.object(rs.subprocess, "Popen", return_value=argparse.Namespace(pid=4242)), \
+                             patch.object(rs.shutil, "which", return_value="/bin/claude"), \
+                             patch.object(rs.engine, "claude_logged_in", return_value=True):
+                            self.assertEqual(self.cli("tick", self.watch, "--only", owner, spawn=rs.spawn_run)[0], 0)
+                    w.load()
+                    self.assertTrue(w.running(owner))
+                    self.assertFalse(w.running(waiting))
+                    self.assertEqual(w.active_run_count(), 1)
+                    code, out = self.cli("tick", self.watch)
+                self.assertEqual(code, 0)
+                self.assertEqual([url for url, _ in self.spawned], [PR1])
+                self.assertIn("waiting for the shared run path", out)
+                self.assertEqual(self.prs()[waiting], {"queued_at": queued_at})
+                if legacy:
+                    self.assertEqual(pidfile.read_text(), "4242 owner-start")
 
     def test_wrapper_exit_with_surviving_group_reserves_slot_then_finalizes_when_group_exits(self):
         self.cli("init", self.watch, "--target", "acme/app", "--own", "review-bot",
