@@ -14,10 +14,47 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Check changed files
+        id: changes
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            BASE="${{ github.event.pull_request.base.sha }}"
+            RANGE="${BASE}...HEAD"
+          else
+            BASE="${{ github.event.before }}"
+            RANGE="${BASE}..HEAD"
+          fi
+          if [ -z "$BASE" ] || [ "$BASE" = "0000000000000000000000000000000000000000" ] || ! git cat-file -e "${BASE}^{commit}" 2>/dev/null; then
+            echo "run_tests=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          CHANGED="$(git diff --name-status "$RANGE")"
+          if [ -z "$CHANGED" ]; then
+            echo "run_tests=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          only_md=true
+          while IFS= read -r line; do
+            [ -n "$line" ] || continue
+            if ! printf '%s\n' "$line" | grep -Eq '^M[[:space:]]+.*\.md$'; then
+              only_md=false
+              break
+            fi
+          done <<< "$CHANGED"
+          if [ "$only_md" = true ]; then
+            echo "Skipping test suites: only existing Markdown files modified."
+            echo "run_tests=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "run_tests=true" >> "$GITHUB_OUTPUT"
+          fi
       - uses: actions/setup-python@v7
+        if: steps.changes.outputs.run_tests == 'true'
         with:
           python-version: '3.14'
       - name: Run test suites
+        if: steps.changes.outputs.run_tests == 'true'
         run: |
           for test in tests/test-*; do
             echo "::group::$test"
