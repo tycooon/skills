@@ -30,19 +30,26 @@ jobs:
             echo "run_tests=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          CHANGED="$(git diff --name-status "$RANGE")"
-          if [ -z "$CHANGED" ]; then
+          saw_any=false
+          only_md=true
+          while IFS= read -r -d '' status; do
+            saw_any=true
+            IFS= read -r -d '' path || { only_md=false; break; }
+            case "$status" in
+              R*|C*) IFS= read -r -d '' _dest || true; only_md=false; break ;;
+              M)
+                case "$path" in
+                  *.md) ;;
+                  *) only_md=false; break ;;
+                esac
+                ;;
+              *) only_md=false; break ;;
+            esac
+          done < <(git diff --name-status -z "$RANGE")
+          if [ "$saw_any" != true ]; then
             echo "run_tests=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          only_md=true
-          while IFS= read -r line; do
-            [ -n "$line" ] || continue
-            if ! printf '%s\n' "$line" | grep -Eq '^M[[:space:]]+.*\.md$'; then
-              only_md=false
-              break
-            fi
-          done <<< "$CHANGED"
           if [ "$only_md" = true ]; then
             echo "Skipping test suites: only existing Markdown files modified."
             echo "run_tests=false" >> "$GITHUB_OUTPUT"

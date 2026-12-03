@@ -35,7 +35,7 @@ To allow these operations without permitting arbitrary GraphQL mutations, add th
 
 ## Tests
 
-Run all tests with (edits modifying only existing Markdown files skip the test suites locally and in CI, while added, deleted, or renamed files still run them):
+Contributors may skip this local command when editing only existing Markdown files; CI skips the test suites automatically in that case (while added, deleted, or renamed files still run them):
 
 ```bash
 for test in tests/test-*; do "$test" || exit; done
