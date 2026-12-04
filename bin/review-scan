@@ -43,7 +43,7 @@ project, the run uses the owner's default CLI login when it is one of the watch'
 
 A watch never stops on its own. A single tick that cannot read any target is logged but not alerted; the second consecutive unreadable tick sends a desktop notification. A review run failing to start or nothing being left to watch alerts immediately. `status` shows the same problem until it clears.
 
-`--notify-cmd CMD` (or `review-scan notify <watch> CMD`; `none` clears, no argument shows,
+`--notify-cmd CMD` (`none` clears; or `review-scan notify <watch> CMD`; no argument shows,
 `--test` sends a test message and exits non-zero on failure, 2 when none is set) names a shell
 command that also receives each new problem's text on stdin, in the watch's state directory;
 a failing command is logged and never fails the tick. Telegram, for example:
@@ -364,6 +364,8 @@ def cmd_init(a):
     notify_cmd = a.notify_cmd
     if notify_cmd is None and (w.dir / "config.json").exists():  # re-init keeps the existing command
         notify_cmd = w.load().config.get("notify_cmd")
+    elif notify_cmd is not None and notify_cmd.lower() == "none":  # `none` clears it, as in `notify`
+        notify_cmd = None
     if notify_cmd:
         source["notify_cmd"] = notify_cmd
     config = engine.initialize_watch(w, a, source)
@@ -933,7 +935,7 @@ def main(argv=None):
                    help="SPEC=ENV_VAR: the variable holding this target's posting token, when the default reviewer-bot one can't post there")
     i.add_argument("--reviewer-model", help="model selects Claude or Codex automatically (default: opus; existing watches keep their model)")
     i.add_argument("--rereview-model", help="optional same-runner model for re-reviews of PRs already settled by this watch (`none` clears it; existing watches keep theirs)")
-    i.add_argument("--notify-cmd", help="shell command that receives each new problem's text on stdin, in addition to the desktop notification and stderr (existing watches keep theirs)")
+    i.add_argument("--notify-cmd", help="shell command that receives each new problem's text on stdin, in addition to the desktop notification and stderr (`none` clears it; existing watches keep theirs)")
     i.add_argument("--effort", default="medium", choices=["low", "medium", "high", "xhigh", "max"])
     i.add_argument("--own", action="append", required=True,
                    help="an account that posts as you: your default account and the reviewer bot (repeat)")

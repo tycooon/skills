@@ -3723,6 +3723,13 @@ class NotifyCmd(Base):
         self.cli("notify", self.watch, "true")
         self.assertEqual(self.config()["notify_cmd"], "true")
 
+    def test_init_none_clears_the_stored_command(self):
+        self.reinit("--notify-cmd", "cat >/dev/null")
+        self.reinit("--notify-cmd", "NONE")
+        self.assertNotIn("notify_cmd", self.config())
+        self.reinit()
+        self.assertNotIn("notify_cmd", self.config())
+
     def test_notify_changes_a_paused_watch_and_keeps_state(self):
         self.cli("tick", self.watch)
         self.cli("pause", self.watch)
