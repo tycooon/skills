@@ -50,6 +50,14 @@ A watch is not a long-running agent session. `~/.claude/bin/review-scan` (instal
 - a review run failed to start, such as `claude` or `codex` missing from the login shell's PATH, or its CLI logged out (`claude auth login` or `codex login` restores it; Claude's CLI login is separate from the desktop app's);
 - nothing is left to watch, because every named PR merged or closed.
 
+**Alerts on a server or a sleeping Mac.** A desktop notification or a `cron.log` line goes unseen there, so give the watch a notify command: `review-scan init ... --notify-cmd CMD` or, on an existing watch, `review-scan notify <watch> CMD` (`review-scan notify <watch>` shows it, `none` clears it, `--test` sends "watch <name>: test notification" through it and exits non-zero if the command fails, or 2 if none is set; a paused watch can be changed too). The command runs in the watch's state directory, receives the alert text on stdin once per new problem, in addition to the desktop notification and stderr, and a failing or hanging command (120 s limit) is logged to `scan.log` without failing the tick. A generic Telegram sink:
+
+```
+review-scan notify <watch> 'curl -fsS --form-string chat_id="$TG_CHAT_ID" --form-string text="$(cat)" "https://api.telegram.org/bot$TG_BOT_TOKEN/sendMessage" >/dev/null'
+```
+
+`TG_CHAT_ID` and `TG_BOT_TOKEN` must be set in the environment the tick runs in: the scheduled tick's login shell profile, or the service unit's environment.
+
 Transient trouble with one target is not a problem of the watch: the tick reports it as `UNREAD` and tries again next time.
 
 **A watch never stops on its own.** There is no quiet cap and no error stop. A quiet watch costs a listing per tick and no model. A broken one notifies and keeps trying, so it recovers by itself once access returns. Use `pause` to suspend new reviews or `uninstall` to stop its schedule and terminate runs in flight.

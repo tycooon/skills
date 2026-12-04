@@ -3699,5 +3699,73 @@ class Covers(unittest.TestCase):
         self.assertFalse(rs.covers("gitlab:gitlab.example.com/gr", mr))
 
 
+class NotifyCmd(Base):
+    def sink(self, name="sink.txt"):
+        return Path(TMP.name) / name
+
+    def config(self):
+        return json.loads((Path(TMP.name) / self.watch / "config.json").read_text())
+
+    def reinit(self, *extra):
+        self.cli("init", self.watch, "--target", "acme/app", "--own", "review-bot", *extra)
+
+    def test_init_stores_keeps_and_notify_clears_the_command(self):
+        self.reinit("--notify-cmd", "cat >/dev/null")
+        self.assertEqual(self.config()["notify_cmd"], "cat >/dev/null")
+        self.reinit()
+        self.assertEqual(self.config()["notify_cmd"], "cat >/dev/null")
+        _, out = self.cli("notify", self.watch)
+        self.assertIn("cat >/dev/null", out)
+        self.cli("notify", self.watch, "none")
+        self.assertNotIn("notify_cmd", self.config())
+        self.reinit()
+        self.assertNotIn("notify_cmd", self.config())
+        self.cli("notify", self.watch, "true")
+        self.assertEqual(self.config()["notify_cmd"], "true")
+
+    def test_notify_changes_a_paused_watch_and_keeps_state(self):
+        self.cli("tick", self.watch)
+        self.cli("pause", self.watch)
+        before = self.prs()
+        self.cli("notify", self.watch, "true")
+        self.assertEqual(self.prs(), before)
+
+    def test_new_problem_pipes_the_message_once(self):
+        sink = self.sink()
+        self.cli("notify", self.watch, f"cat >> {sink}")
+
+        def spawn(w, url, brief, model=None):
+            raise FileNotFoundError("claude")
+        self.cli("tick", self.watch, spawn=spawn)
+        self.assertEqual(len(self.notified), 1)
+        self.assertEqual(sink.read_text(), self.notified[0] + "\n")
+        self.cli("tick", self.watch, spawn=spawn)
+        self.assertEqual(sink.read_text(), self.notified[0] + "\n")
+
+    def test_command_runs_in_the_state_directory_without_run_dir(self):
+        self.assertNotIn("run_dir", self.config())
+        sink = self.sink("cwd.txt")
+        self.cli("notify", self.watch, f"pwd > {sink}")
+        code, _ = self.cli("notify", self.watch, "--test")
+        self.assertEqual(code, 0)
+        self.assertEqual(Path(sink.read_text().strip()).resolve(), (Path(TMP.name) / self.watch).resolve())
+
+    def test_test_flag_reports_success_failure_and_missing_command(self):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertEqual(self.cli("notify", self.watch, "--test")[0], 2)
+        self.assertIn("no notify command", err.getvalue())
+        sink = self.sink("msg.txt")
+        self.cli("notify", self.watch, f"cat > {sink}")
+        self.assertEqual(self.cli("notify", self.watch, "--test")[0], 0)
+        self.assertEqual(sink.read_text(), f"watch {self.watch}: test notification\n")
+        self.cli("notify", self.watch, "echo boom >&2; exit 3")
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertEqual(self.cli("notify", self.watch, "--test")[0], 1)
+        self.assertIn("exited 3", err.getvalue())
+        self.assertIn("boom", err.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)
