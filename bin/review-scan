@@ -3,7 +3,7 @@
 
   review-scan init <watch> --target SPEC... [--filter SPEC=TEXT]... [--token SPEC=ENV_VAR]...
                    [--reviewer-model MODEL] [--rereview-model MODEL] [--effort LEVEL]
-                   --own LOGIN... [--max-parallel N] [--dormant-days N]
+                   [--notify-cmd CMD] --own LOGIN... [--max-parallel N] [--dormant-days N]
   review-scan tick <watch> [--full] [--only PR_URL] [--dry-run]
   review-scan pause <watch>
   review-scan resume <watch>
@@ -15,6 +15,7 @@
   review-scan status [<watch>]
   review-scan account <watch> [ACCOUNT ...]
   review-scan model <watch> [MODEL] [--effort LEVEL] [--rereview-model MODEL|none]
+  review-scan notify <watch> [CMD | none] [--test]
   review-scan install <watch> [--interval SECONDS]
   review-scan uninstall <watch>
 
@@ -41,6 +42,15 @@ project, the run uses the owner's default CLI login when it is one of the watch'
 `pause` persists across configuration and schedule changes: every tick skips work, including manual and dry-run ticks, and nudges queue rechecks without starting a tick. Reviews already in flight can finish and settle. `resume` keeps the schedule unchanged and leaves scanning to the next tick; use `tick` for an immediate scan. An unscheduled watch stays unscheduled.
 
 A watch never stops on its own. A single tick that cannot read any target is logged but not alerted; the second consecutive unreadable tick sends a desktop notification. A review run failing to start or nothing being left to watch alerts immediately. `status` shows the same problem until it clears.
+
+`--notify-cmd CMD` (`none` clears; or `review-scan notify <watch> CMD`; no argument shows,
+`--test` sends a test message and exits non-zero on failure, 2 when none is set) names a shell
+command that also receives each new problem's text on stdin, in the watch's state directory;
+a failing command is logged and never fails the tick. Telegram, for example:
+  curl -fsS --form-string chat_id="$TG_CHAT_ID" --form-string text="$(cat)" \
+    "https://api.telegram.org/bot$TG_BOT_TOKEN/sendMessage" >/dev/null
+TG_CHAT_ID and TG_BOT_TOKEN must be set in the environment the tick runs in: the scheduled
+tick's login shell, or the service unit.
 
 Targets: GitHub `owner/repo`, `owner` (every repo of an org or user) or a PR URL;
 GitLab `gitlab:HOST/group[/subgroup]`, `gitlab:HOST/group/project!` (a single project:
@@ -349,9 +359,16 @@ def cmd_init(a):
     w = engine.Watch(a.watch)
     filters = per_target(a, "filter", "TEXT")
     tokens = per_target(a, "token", "ENV_VAR")
-    config = engine.initialize_watch(w, a, {
-        "targets": [{"spec": t, "filter": filters.get(t), "token": tokens.get(t)} for t in a.target],
-        "own": a.own, "dormant_days": a.dormant_days})
+    source = {"targets": [{"spec": t, "filter": filters.get(t), "token": tokens.get(t)} for t in a.target],
+              "own": a.own, "dormant_days": a.dormant_days}
+    notify_cmd = a.notify_cmd
+    if notify_cmd is None and (w.dir / "config.json").exists():  # re-init keeps the existing command
+        notify_cmd = w.load().config.get("notify_cmd")
+    elif notify_cmd is not None and notify_cmd.lower() == "none":  # `none` clears it, as in `notify`
+        notify_cmd = None
+    if notify_cmd:
+        source["notify_cmd"] = notify_cmd
+    config = engine.initialize_watch(w, a, source)
     print(f"watch {a.watch}: {len(a.target)} target(s), {engine.reviewer_label(config['runner'], config)} at {a.effort} effort, state in {w.dir}")
     return 0
 
@@ -918,6 +935,7 @@ def main(argv=None):
                    help="SPEC=ENV_VAR: the variable holding this target's posting token, when the default reviewer-bot one can't post there")
     i.add_argument("--reviewer-model", help="model selects Claude or Codex automatically (default: opus; existing watches keep their model)")
     i.add_argument("--rereview-model", help="optional same-runner model for re-reviews of PRs already settled by this watch (`none` clears it; existing watches keep theirs)")
+    i.add_argument("--notify-cmd", help="shell command that receives each new problem's text on stdin, in addition to the desktop notification and stderr (`none` clears it; existing watches keep theirs)")
     i.add_argument("--effort", default="medium", choices=["low", "medium", "high", "xhigh", "max"])
     i.add_argument("--own", action="append", required=True,
                    help="an account that posts as you: your default account and the reviewer bot (repeat)")
@@ -957,6 +975,10 @@ def main(argv=None):
     mod.add_argument("model", nargs="?", help="e.g. opus, sonnet, gpt-6-astra or a full model id; selects the CLI automatically")
     mod.add_argument("--effort", choices=["low", "medium", "high", "xhigh", "max"])
     mod.add_argument("--rereview-model", help="optional same-runner model for re-reviews of settled PRs (`none` clears it)")
+    nt = sub.add_parser("notify", help="show, set or clear the command that receives the watch's alerts")
+    nt.add_argument("watch")
+    nt.add_argument("command", nargs="?", metavar="CMD", help="shell command reading the message on stdin; `none` clears it")
+    nt.add_argument("--test", action="store_true", help="send a test message through the configured command")
     acc = sub.add_parser("account", help="show or switch the Claude account the watch's runs use")
     acc.add_argument("watch")
     acc.add_argument("config", nargs="*", metavar="ACCOUNT", help="priority order: default, config directories, or token files")
@@ -969,7 +991,7 @@ def main(argv=None):
     ins.add_argument("--interval", type=int, default=120, help="seconds between scheduled ticks (default: 120)")
     a = p.parse_args(argv)
     try:
-        return {"init": cmd_init, "tick": engine.cmd_tick, "settle": cmd_settle, "nudge": cmd_nudge, "status": engine.cmd_status, "list": engine.cmd_list, "account": engine.cmd_account, "model": engine.cmd_model,
+        return {"init": cmd_init, "tick": engine.cmd_tick, "settle": cmd_settle, "nudge": cmd_nudge, "status": engine.cmd_status, "list": engine.cmd_list, "account": engine.cmd_account, "model": engine.cmd_model, "notify": engine.cmd_notify,
                 "install": engine.cmd_install, "uninstall": engine.cmd_uninstall,
                 "pause": engine.cmd_pause_resume, "resume": engine.cmd_pause_resume, "wait": cmd_wait}[a.cmd](a)
     except engine.ScanError as e:

@@ -1970,10 +1970,51 @@ def notify_watch(w, message):
     notify(message)
     if w.config.get("notify_cmd"):
         try:
-            p = run_shell(w.config["notify_cmd"], w.config["run_dir"], message + "\n")
+            p = run_shell(w.config["notify_cmd"], notify_dir(w), message + "\n")
             p.check_returncode()
         except (OSError, subprocess.SubprocessError) as e:
             w.log(f"notification command failed: {e}")
+
+
+def notify_dir(w):
+    """Where a watch's notify command runs: its run_dir, or the state directory for configs without one."""
+    return w.config.get("run_dir") or w.dir
+
+
+def cmd_notify(a):
+    """Show, set, clear or test a watch's notify command. Allowed on a paused watch; state is kept."""
+    w = Watch(a.watch)
+    if a.test:
+        if a.command is not None:
+            raise SystemExit("--test sends through the configured command; set it first, then test")
+        command = w.load().config.get("notify_cmd")
+        if not command:
+            print(f"watch {a.watch}: no notify command configured", file=sys.stderr)
+            return 2
+        try:
+            p = run_shell(command, notify_dir(w), f"watch {a.watch}: test notification\n")
+        except (OSError, subprocess.SubprocessError) as e:
+            print(f"watch {a.watch}: notify command failed: {e}", file=sys.stderr)
+            return 1
+        if p.returncode:
+            print(f"watch {a.watch}: notify command exited {p.returncode}", file=sys.stderr)
+            if p.stderr.strip():
+                print(p.stderr.strip(), file=sys.stderr)
+            return 1
+        print(f"watch {a.watch}: test notification sent (notify command exited 0)")
+        return 0
+    if a.command is None:
+        command = w.load().config.get("notify_cmd")
+        print(f"watch {a.watch}: notify command {command if command else 'not set'}")
+        return 0
+    with w.locked() as w:
+        if a.command.lower() == "none":
+            w.config.pop("notify_cmd", None)
+        else:
+            w.config["notify_cmd"] = a.command
+        write_json(w.dir / "config.json", w.config)
+    print(f"watch {a.watch}: " + (f"notify command {a.command}" if "notify_cmd" in w.config else "notify command cleared"))
+    return 0
 
 
 class CommandSource:

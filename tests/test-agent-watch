@@ -399,6 +399,12 @@ class CommandWatch(WatchCase):
         self.tick()
         self.assertEqual(self.state()['one']['settled'], before)
 
+    def test_notify_command_runs_in_run_dir_or_else_the_state_directory(self):
+        w = self.aw.Watch('work').load()
+        self.assertEqual(self.aw.notify_dir(w), w.config['run_dir'])
+        del w.config['run_dir']
+        self.assertEqual(self.aw.notify_dir(w), w.dir)
+
     def test_list_failure_notifies_once_via_command(self):
         target = self.root / 'notices'
         self.init('--notify-cmd', 'cat >> ' + shlex.quote(str(target)))
