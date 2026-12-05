@@ -20,10 +20,14 @@
   review-scan uninstall <watch>
 
 A tick lists every open PR of the watch's targets in one cheap call per target and
-starts a fresh `claude -p` or `codex exec` run, on the watch's reviewer model, for each PR that changed
+starts a fresh `claude -p`, `codex exec` or `agy -p` run, on the watch's reviewer model, for each PR that changed
 since a run last settled it: a new head, new activity, or a recheck someone asked for.
 The model selects the CLI: Claude IDs and opus/sonnet/haiku aliases use Claude;
-gpt-*, codex/codex-* and o-series IDs use Codex. Unknown model names are rejected.
+gpt-*, codex/codex-* and o-series IDs use Codex; `agy:<model>` uses the Antigravity CLI
+with a model id from `agy models`, whose name carries the effort. An agy watch selects
+the Antigravity login with `account <watch> ACCOUNT` (`default` for the host's own login,
+or a named login such as the devbox's `google2`), exported to runs as
+`AGENT_RUN_AGY_ACCOUNT`. Unknown model names are rejected.
 An optional `--rereview-model` (same runner; `none` clears it) is used when a PR already has a
 settled record in the watch state, while first reviews keep using the reviewer model.
 A PR that has not changed costs nothing: no agent runs. The run follows the review-scan skill's
@@ -369,7 +373,9 @@ def cmd_init(a):
     if notify_cmd:
         source["notify_cmd"] = notify_cmd
     config = engine.initialize_watch(w, a, source)
-    print(f"watch {a.watch}: {len(a.target)} target(s), {engine.reviewer_label(config['runner'], config)} at {a.effort} effort, state in {w.dir}")
+    effort = " (effort from the model)" if config["runner"] == "agy" else f" at {a.effort} effort"
+    print(f"watch {a.watch}: {len(a.target)} target(s), "
+          f"{engine.reviewer_label(config['runner'], config)}{effort}, state in {w.dir}")
     return 0
 
 
@@ -607,6 +613,9 @@ def build_brief(w, r, rec, reason, siblings, now):
     if w.runner == "codex":
         lines.append("- This run is in Codex's workspace-write sandbox: a fetch into a shared clone is refused; "
                      "rerun that fetch with escalated permissions so the automatic approval reviewer can approve it.")
+    if w.runner == "agy":
+        lines.append("- Sign every review, reply and verdict `AI reviewer: Antigravity` (a model qualifier may follow), "
+                     "so later runs of this watch count it as the watch's own history.")
     for former in cfg.get("former_agents", []):
         since = former.get("since", cfg["created"])
         lines.append(f"- For reviews between {since} and {former['until']}, this watch ran on {former['agent']}; "
@@ -933,7 +942,7 @@ def main(argv=None):
     i.add_argument("--filter", action="append", help="SPEC=TEXT: a judgment-call filter the run applies")
     i.add_argument("--token", action="append",
                    help="SPEC=ENV_VAR: the variable holding this target's posting token, when the default reviewer-bot one can't post there")
-    i.add_argument("--reviewer-model", help="model selects Claude or Codex automatically (default: opus; existing watches keep their model)")
+    i.add_argument("--reviewer-model", help="model selects Claude, Codex or agy automatically; agy models are agy:<id> (default: opus; existing watches keep their model)")
     i.add_argument("--rereview-model", help="optional same-runner model for re-reviews of PRs already settled by this watch (`none` clears it; existing watches keep theirs)")
     i.add_argument("--notify-cmd", help="shell command that receives each new problem's text on stdin, in addition to the desktop notification and stderr (`none` clears it; existing watches keep theirs)")
     i.add_argument("--effort", default="medium", choices=["low", "medium", "high", "xhigh", "max"])
@@ -972,16 +981,17 @@ def main(argv=None):
     sub.add_parser("list")
     mod = sub.add_parser("model", help="show or change the model and effort the watch's runs use")
     mod.add_argument("watch")
-    mod.add_argument("model", nargs="?", help="e.g. opus, sonnet, gpt-6-astra or a full model id; selects the CLI automatically")
+    mod.add_argument("model", nargs="?", help="e.g. opus, sonnet, gpt-6-astra or agy:gemini-4-neon-high; selects the CLI automatically")
     mod.add_argument("--effort", choices=["low", "medium", "high", "xhigh", "max"])
     mod.add_argument("--rereview-model", help="optional same-runner model for re-reviews of settled PRs (`none` clears it)")
     nt = sub.add_parser("notify", help="show, set or clear the command that receives the watch's alerts")
     nt.add_argument("watch")
     nt.add_argument("command", nargs="?", metavar="CMD", help="shell command reading the message on stdin; `none` clears it")
     nt.add_argument("--test", action="store_true", help="send a test message through the configured command")
-    acc = sub.add_parser("account", help="show or switch the Claude account the watch's runs use")
+    acc = sub.add_parser("account", help="show or switch the Claude or agy account the watch's runs use")
     acc.add_argument("watch")
-    acc.add_argument("config", nargs="*", metavar="ACCOUNT", help="priority order: default, config directories, or token files")
+    acc.add_argument("config", nargs="*", metavar="ACCOUNT",
+                     help="Claude: priority order of default, config directories or token files; agy: one Antigravity login name, or `default`")
     sub.add_parser("status").add_argument("watch", nargs="?", help="omit to list every watch")
     sub.add_parser("pause", help="pause new reviews; runs in flight can finish").add_argument("watch")
     sub.add_parser("resume", help="resume reviews on the next tick; schedule unchanged").add_argument("watch")

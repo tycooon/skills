@@ -57,7 +57,7 @@ runs use the local wrapper as before. The launcher must run the tool where run_d
 and the watch's state are available: the brief calls agent-watch settle there.
 The engine appends one of these subcommands to the argv (without a shell):
   start: receives {tool, model, effort, run_dir, brief, log, last, watch, key} as JSON
-    on stdin; tool is codex or claude, key is the item's slug, and log and last are
+    on stdin; tool is codex, agy or claude, key is the item's slug, and log and last are
     absolute output paths. Print exactly one nonempty run-id line and exit 0.
   status <id>: print running, succeeded or failed and exit 0. Failure, invalid output
     or a 10-second timeout logs ERROR and keeps the run alive to prevent duplicates.
@@ -71,11 +71,14 @@ macOS desktop notifications. Linux sends no desktop notification. A notification
 command failure is logged without changing tick accounting. Agent runs also use DIR.
 
 State: $AGENT_WATCH_HOME (default ~/.local/state/agent-watch)/<watch>/prs.json.
-Model IDs select Claude or Codex, as in review-scan. An optional --rereview-model
+Model IDs select Claude, Codex or agy, as in review-scan: agy:<model> names a model
+from `agy models` (its effort is in the name, so the watch's --effort is unused), and
+account <watch> ACCOUNT selects the Antigravity login (default, or a named login such
+as google2) that runs export as AGENT_RUN_AGY_ACCOUNT. An optional --rereview-model
 (same runner; `none` clears it) is used when every item in a batch already has a
 settled record; `model <watch> [MODEL] [--effort LEVEL] [--rereview-model MODEL|none]`
 updates these in place. Account/model commands and
-former-agent history work the same way. account accepts an ordered list of default,
+former-agent history work the same way. For Claude, account accepts an ordered list of default,
 config directories or token files containing one CLAUDE_CODE_OAUTH_TOKEN assignment
 (optionally export and quoted). Legacy claude_config remains readable; account writes
 claude_accounts instead. Local Claude runs use the first authenticated account whose
@@ -128,7 +131,9 @@ RUN_LOG_SCAN_BYTES = 4 * 1024 * 1024
 RUN_LOG_HEADER_BYTES = 4096
 _logged_in = {}
 _codex_logged_in = None
+_agy_logged_in = {}
 CHAIN_AFTER = 60
+AGY_PROMPT_LIMIT = 120 * 1024  # agy takes the prompt as one argv string, capped at 128 KiB (MAX_ARG_STRLEN)
 RUNS_TO_KEEP = 10
 RUN_RETENTION_DAYS = 30
 LOCAL_STOP_GRACE = 5.0
@@ -594,7 +599,7 @@ def initialize_watch(w, a, source_config):
     if rereview is not None:
         config["rereview_model"] = rereview
     if previous:
-        for key in ("claude_accounts", "claude_config", "former_agents", "created"):
+        for key in ("claude_accounts", "claude_config", "agy_account", "former_agents", "created"):
             if key in previous:
                 config[key] = previous[key]
         config["runner"] = previous.get("runner", "claude")
@@ -606,13 +611,30 @@ def initialize_watch(w, a, source_config):
     return config
 
 
+AGY_MODEL = re.compile(r"agy:(.+)")
+AGY_MODEL_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+RUNNER_AGENTS = {"claude": "Claude", "codex": "Codex", "agy": "Antigravity"}
+
+
+def agy_model(model):
+    """The model id an `agy:<model>` spec names, validated as one argv token."""
+    match = AGY_MODEL.fullmatch(model or "")
+    if not match or not AGY_MODEL_ID.fullmatch(match[1]):
+        raise SystemExit(f"bad agy model {model!r}: use agy:<model>, with a model id from `agy models` "
+                         "(for example agy:gemini-4-neon-high)")
+    return match[1]
+
+
 def runner_for_model(model):
+    if (model or "").startswith("agy:"):
+        agy_model(model)
+        return "agy"
     if model.startswith(("gpt-", "codex-")) or re.fullmatch(r"codex|o\d+(?:-.+)?", model):
         return "codex"
     if model.startswith("claude-") or re.fullmatch(r"(?:opus|sonnet|haiku)(?:\[\d+[km]\])?", model):
         return "claude"
     raise SystemExit(f"cannot infer a runner for model {model!r}; use a Claude ID, opus/sonnet/haiku, "
-                     "or a gpt-*, codex or o-series model")
+                     "a gpt-*, codex or o-series model, or agy:<model>")
 
 
 def validate_rereview_model(primary_runner, rereview_model):
@@ -634,9 +656,16 @@ def model_for_batch(w, batch):
     return w.config["reviewer_model"]
 
 
+def agy_account(cfg):
+    return cfg.get("agy_account") or ""
+
+
 def reviewer_label(runner, cfg):
     rereview = cfg.get("rereview_model")
     extra = f" (re-reviews: {rereview})" if rereview else ""
+    if runner == "agy":
+        account = agy_account(cfg)
+        return f"reviewer agy {agy_model(cfg['reviewer_model'])}{' on account ' + account if account else ''}{extra}"
     return f"reviewer {runner} {cfg['reviewer_model']}{extra}"
 
 
@@ -644,7 +673,8 @@ def set_runner(config, runner):
     if runner != config.get("runner", "claude"):
         history = config.setdefault("former_agents", [])
         since = history[-1]["until"] if history else config["created"]
-        history.append({"agent": config.get("runner", "claude").title(), "since": since, "until": iso(now_utc())})
+        prior = config.get("runner", "claude")
+        history.append({"agent": RUNNER_AGENTS.get(prior, prior.title()), "since": since, "until": iso(now_utc())})
     config["runner"] = runner
 
 
@@ -1194,6 +1224,30 @@ def codex_logged_in():
     return _codex_logged_in
 
 
+def agy_env(account=None):
+    env = claude_env(None)
+    env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
+    env.pop("AGENT_RUN_AGY_ACCOUNT", None)
+    if account:
+        env["AGENT_RUN_AGY_ACCOUNT"] = account
+    return env
+
+
+def agy_logged_in(account=None):
+    """Cache each Antigravity login's status per process; unreadable status must not block runs.
+
+    On a devbox, the `agy` wrapper exits nonzero when the named login is missing or expired, so
+    `agy models` checks both the CLI and the account there."""
+    key = account or "default"
+    if key not in _agy_logged_in:
+        try:
+            p = subprocess.run(["agy", "models"], capture_output=True, text=True, timeout=30, env=agy_env(account))
+            _agy_logged_in[key] = p.returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            _agy_logged_in[key] = True
+    return _agy_logged_in[key]
+
+
 def run_artifacts(directory):
     runs = {}
     with contextlib.suppress(OSError):
@@ -1290,6 +1344,11 @@ def events_result(events):
             completed = event.get("is_error") is not True and event.get("subtype") == "success"
             if not completed:
                 error = event.get("result") or next(iter(event.get("errors") or []), None) or error
+        elif event.get("event") == "result":  # agy emits {"event": "result", "result": {status, response, error}}
+            result = event.get("result") if isinstance(event.get("result"), dict) else {}
+            completed = str(result.get("status", "")).upper() == "SUCCESS"
+            if not completed:
+                error = result.get("error") or result.get("response") or error
     message = (" ".join(str(error).split())[:120] if error else "") or "no result in the log"
     return completed, message
 
@@ -1476,6 +1535,16 @@ def spawn_run(w, url, brief, model=None):
         if runner == "codex":
             if not codex_logged_in():
                 raise PermissionError("the codex CLI is logged out; run `codex login`")
+        elif runner == "agy":
+            if len(brief.encode()) > AGY_PROMPT_LIMIT:
+                raise ScanError(f"the brief is {len(brief.encode())} bytes; agy takes it as one argument, "
+                                f"which must stay under {AGY_PROMPT_LIMIT} bytes. Shorten the brief.")
+            if not agy_logged_in(agy_account(cfg)):
+                raise PermissionError(
+                    "the agy CLI is logged out"
+                    + (f" for account {agy_account(cfg)}" if agy_account(cfg) else "")
+                    + "; sign that Antigravity login in on this host, or reseed it with the devbox role's "
+                      "`devbox-agy-reseed` tag")
         else:
             account, env = pick_claude_account(w)
     slug = w.slug(url)
@@ -1505,6 +1574,15 @@ def spawn_run(w, url, brief, model=None):
             for path in codex_git_dirs(run_dir):
                 cmd.extend(["--add-dir", path])
             cmd.extend(["--approve-for-me", "--skip-git-repo-check", "--json", "-o", str(last_path), "-"])
+        elif runner == "agy":
+            env = agy_env(agy_account(cfg))
+            run_dir = str(Path(cfg.get("run_dir", str(w.dir))).resolve())
+            settings = json.dumps({"useG1Credits": False, "trustedWorkspaces": [run_dir]})
+            # `-p` takes the next argument as the prompt, so read the brief that is on stdin into it.
+            cmd = ["/bin/sh", "-c",
+                   "exec agy --model \"$1\" --settings " + shlex.quote(settings) +
+                   ' --output-format stream-json --dangerously-skip-permissions -p "$(cat)"',
+                   "agy", agy_model(model)]
         else:
             cmd = ["claude", "-p", "--model", model, "--effort", cfg["effort"],
                    "--permission-mode", "auto", "--output-format", "stream-json", "--verbose"]
@@ -1522,7 +1600,7 @@ def spawn_run(w, url, brief, model=None):
             with w.launcher_locked():
                 log_path.touch()
                 run_id = launcher_command(launcher, "start", data={
-                    "tool": runner, "model": model, "effort": cfg["effort"],
+                    "tool": runner, "model": agy_model(model) if runner == "agy" else model, "effort": cfg["effort"],
                     "run_dir": cfg.get("run_dir", str(w.dir)), "brief": brief,
                     "log": str(log_path.resolve()), "last": str(last_path.resolve()),
                     "watch": w.name, "key": slug})
@@ -1639,6 +1717,29 @@ def print_accounts(w, auth=False, heading=True):
                 print(f"    not logged in yet: {account_login(account)}; until then the tick reports its runs as failing to start")
 
 
+def print_agy_account(w, auth=False):
+    account = agy_account(w.config)
+    print(f"watch {w.name}: the Antigravity login {account or 'default'}")
+    if not auth:
+        return
+    if not shutil.which("agy"):
+        print("  agy is not on PATH")
+        return
+    try:
+        p = subprocess.run(["agy", "models"], capture_output=True, text=True, timeout=30, env=agy_env(account))
+    except (OSError, subprocess.SubprocessError) as e:
+        print(f"  cannot read the login status: {e}")
+        return
+    if p.returncode == 0:
+        print("  logged in")
+        return
+    detail = (p.stderr or p.stdout).strip().splitlines()
+    hint = f"AGENT_RUN_AGY_ACCOUNT={account} agy" if account else "agy"
+    print(f"  not logged in yet: sign in with `{hint}`"
+          + (f" ({detail[0]})" if detail else "")
+          + "; on a devbox the role's `devbox-agy-reseed` tag seeds it from the vault")
+
+
 def cmd_account(a):
     """Set ordered Claude accounts; running agents keep the account they started with."""
     w = Watch(a.watch).load()
@@ -1646,6 +1747,23 @@ def cmd_account(a):
         if a.config:
             raise SystemExit("Codex runs use the codex CLI's own login; run `codex login`")
         print(f"watch {a.watch}: the codex CLI login")
+        return 0
+    if w.runner == "agy":
+        if a.config:
+            if len(a.config) != 1:
+                raise SystemExit("agy runs use one Antigravity login; pass a single account name, "
+                                 "or `default` for the host's own login")
+            value = a.config[0]
+            if value != "default" and not re.fullmatch(r"[a-z0-9]+", value):
+                raise SystemExit(f"bad agy account {value!r}: lowercase letters and digits, or `default`")
+            with w.locked() as w:
+                if value == "default":
+                    w.config.pop("agy_account", None)
+                else:
+                    w.config["agy_account"] = value
+                write_json(w.dir / "config.json", w.config)
+            print(f"watch {a.watch}: runs from now on use the Antigravity login {value}")
+        print_agy_account(w, auth=True)
         return 0
     if a.config:
         accounts = []
@@ -1690,7 +1808,8 @@ def cmd_model(a):
         runner_for_model(rereview_arg)
     if a.model is None and a.effort is None and rereview_arg is None:
         cfg = w.load().config
-        print(f"watch {a.watch}: {reviewer_label(w.runner, cfg)} at {cfg['effort']} effort")
+        effort = " (effort from the model)" if w.runner == "agy" else f" at {cfg['effort']} effort"
+        print(f"watch {a.watch}: {reviewer_label(w.runner, cfg)}{effort}")
         return 0
     with w.locked() as w:
         target_runner = runner if runner is not None else w.runner
@@ -1706,7 +1825,8 @@ def cmd_model(a):
         else:
             w.config["rereview_model"] = rereview
         write_json(w.dir / "config.json", w.config)
-    print(f"watch {a.watch}: runs from now on use {reviewer_label(w.runner, w.config)} at {w.config['effort']} effort")
+    effort = " (effort from the model)" if w.runner == "agy" else f" at {w.config['effort']} effort"
+    print(f"watch {a.watch}: runs from now on use {reviewer_label(w.runner, w.config)}{effort}")
     return 0
 
 
@@ -1731,7 +1851,12 @@ def cmd_status(a, limit=15):
         return cmd_list(a)
     w = Watch(a.watch).load()
     cfg, now = w.config, now_utc()
-    account = "the codex CLI login" if w.runner == "codex" else ", ".join(account_id(a) for a in claude_accounts(cfg))
+    if w.runner == "codex":
+        account = "the codex CLI login"
+    elif w.runner == "agy":
+        account = f"the Antigravity login {agy_account(cfg) or 'default'}"
+    else:
+        account = ", ".join(account_id(a) for a in claude_accounts(cfg))
     print(f"account: {account}")
     if w.runner == "claude" and not cfg.get("launcher"):
         print_accounts(w, heading=False)
@@ -1743,8 +1868,14 @@ def cmd_status(a, limit=15):
             print(str(e))
         for problem in w.account_problems:
             print(problem)
-    detail = f"{cfg['effort']}, re-reviews: {cfg['rereview_model']}" if cfg.get("rereview_model") else cfg["effort"]
-    print(f"watch {w.name}: reviewer {w.runner} {cfg['reviewer_model']} ({detail}), max {cfg['max_parallel']} runs, "
+    if w.runner == "agy":
+        account = agy_account(cfg)
+        label = f"reviewer agy {agy_model(cfg['reviewer_model'])}" + (f" on account {account}" if account else "")
+        detail = "effort from the model" + (f", re-reviews: {cfg['rereview_model']}" if cfg.get("rereview_model") else "")
+    else:
+        detail = f"{cfg['effort']}, re-reviews: {cfg['rereview_model']}" if cfg.get("rereview_model") else cfg["effort"]
+        label = f"reviewer {w.runner} {cfg['reviewer_model']}"
+    print(f"watch {w.name}: {label} ({detail}), max {cfg['max_parallel']} runs, "
           f"{SOURCE.policy(w)}{schedule_status(w)}")
     for line in SOURCE.describe(w, detail=True):
         print(line)

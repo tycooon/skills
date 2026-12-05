@@ -551,6 +551,18 @@ class CommandWatch(WatchCase):
             self.assertFalse(self.aw.run_result(beyond_cap)[0])
         self.assertIn('last 3 runs failed: tail failure', self.state()['_alert']['problem'])
 
+    def test_agy_result_events_are_read_and_successful_runs_do_not_alert(self):
+        success = [{'event': 'init', 'conversation_id': 'c-1', 'init': {}},
+                   {'event': 'result', 'result': {'status': 'SUCCESS', 'response': 'done'}}]
+        log = self.run_log('one', '20261031T095900Z', success)
+        self.assertTrue(self.aw.run_result(log)[0])
+        failure = [{'event': 'result', 'result': {'status': 'ERROR', 'error': 'boom'}}]
+        log = self.run_log('one', '20261031T095800Z', failure)
+        self.assertEqual(self.aw.run_result(log), (False, 'boom'))
+        self.failed_history(success)
+        self.tick()
+        self.assertEqual(self.state()['_alert'], {})
+
     def test_reconnecting_runs_finish_successfully_without_alert(self):
         logs = self.failed_history([
             {'type': 'error', 'message': 'Reconnecting... 1/5'},
