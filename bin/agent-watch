@@ -1286,11 +1286,25 @@ def final_record_header(f, offset, size):
                        r'("(?:[^"\\]|\\.)*"|true|false|null|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)\s*([,}])')
     event, pos = {}, 1
     while match := field.match(prefix, pos):
-        if match[1] in ("type", "subtype", "is_error"):
+        if match[1] in ("type", "subtype", "is_error", "event"):
             event[match[1]] = json.loads(match[2])
         pos = match.end()
         if match[3] == "}":
             break
+    if event.get("event") == "result":
+        # agy nests the outcome: {"event": "result", "result": {"status": "SUCCESS", ...}}.
+        nested = re.search(r'"result"\s*:\s*\{', prefix)
+        result = {}
+        if nested:
+            pos = nested.end()
+            while match := field.match(prefix, pos):
+                if match[1] in ("status", "error"):
+                    result[match[1]] = json.loads(match[2])
+                pos = match.end()
+                if match[3] == "}":
+                    break
+        event["result"] = result
+        return event
     if event.get("type") == "result" and not {"subtype", "is_error"} <= event.keys():
         return None
     return event
@@ -2267,7 +2281,8 @@ def cmd_init(a):
                                      "max_items_per_run": a.max_items_per_run,
                                      "max_runs_per_day": a.max_runs_per_day, "max_attempts": a.max_attempts,
                                      **({"launcher": a.launcher} if a.launcher is not None else {})})
-    print(f"watch {w.name}: command source, {reviewer_label(config['runner'], config)} at {a.effort} effort, state in {w.dir}")
+    effort = " (effort from the model)" if config["runner"] == "agy" else f" at {a.effort} effort"
+    print(f"watch {w.name}: command source, {reviewer_label(config['runner'], config)}{effort}, state in {w.dir}")
     return 0
 
 

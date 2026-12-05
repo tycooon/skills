@@ -119,6 +119,12 @@ class WatchCase(unittest.TestCase):
 
 
 class CommandWatch(WatchCase):
+    def test_agy_init_prints_effort_from_the_model(self):
+        _, out, _ = self.cli('init', 'agy', '--source-cmd', self.cmd, '--run-dir', str(self.root),
+                             '--reviewer-model', 'agy:gemini-4-neon-high')
+        self.assertIn('reviewer agy gemini-4-neon-high (effort from the model)', out)
+        self.assertEqual(self.aw.Watch('agy').load().config['runner'], 'agy')
+
     def test_fingerprint_lifecycle_and_contract(self):
         self.assertEqual(self.tick()[0], 0)
         self.assertEqual(len(self.started), 1)
@@ -562,6 +568,19 @@ class CommandWatch(WatchCase):
         self.failed_history(success)
         self.tick()
         self.assertEqual(self.state()['_alert'], {})
+
+    def test_oversized_agy_result_reads_its_nested_status(self):
+        for status, error, expected in (('SUCCESS', None, True), ('ERROR', 'boom', False)):
+            with self.subTest(status=status):
+                result = {'status': status, 'response': 'x' * 200000}
+                if error is not None:
+                    result = {'status': status, 'error': error, 'response': 'x' * 200000}
+                log = self.run_log('one', '20261031T095900Z', [])
+                log.write_text(json.dumps({'event': 'result', 'result': result}) + '\n')
+                success, message = self.aw.run_result(log)
+                self.assertEqual(success, expected)
+                if error is not None:
+                    self.assertEqual(message, error)
 
     def test_reconnecting_runs_finish_successfully_without_alert(self):
         logs = self.failed_history([
