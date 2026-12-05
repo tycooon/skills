@@ -2404,6 +2404,17 @@ class AgyRunner(Base):
         self.assertIn("account: the Antigravity login google2", out)
         self.assertIn("effort from the model", out)
 
+    def test_init_preserves_the_agy_account(self):
+        self.switch()
+        self.set_account("google2")
+        self.cli("init", self.watch, "--target", "acme/app", "--own", "review-bot")
+        self.assertEqual((self.config()["runner"], self.config()["agy_account"]), ("agy", "google2"))
+        name = self.watch + "-new"
+        self.cli("init", name, "--target", "acme/app", "--own", "review-bot",
+                 "--reviewer-model", "agy:gemini-4-neon-high")
+        self.assertEqual(rs.Watch(name).load().config["runner"], "agy")
+        self.assertNotIn("agy_account", rs.Watch(name).load().config)
+
     def test_brief_names_the_agy_identity(self):
         self.switch()
         self.cli("tick", self.watch)
