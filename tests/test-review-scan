@@ -2238,6 +2238,214 @@ class CodexRunner(Base):
                 self.assertEqual(run.call_args.kwargs["timeout"], 30)
 
 
+class AgyRunner(Base):
+    def config(self):
+        return rs.Watch(self.watch).load().config
+
+    def switch(self, model="agy:gemini-4-neon-high"):
+        return self.cli("model", self.watch, model)
+
+    def set_account(self, account):
+        w = rs.Watch(self.watch).load()
+        w.config["agy_account"] = account
+        rs.write_json(w.dir / "config.json", w.config)
+
+    def test_model_names_select_agy_and_bad_ids_are_rejected(self):
+        for model in ("agy:gemini-4-neon-high", "agy:claude-sonnet-5-5-medium", "agy:gemini-4-neon"):
+            with self.subTest(model=model):
+                _, out = self.switch(model)
+                self.assertIn(f"reviewer agy {model[4:]}", out)
+                self.assertEqual(self.config()["runner"], "agy")
+                self.assertIn("effort from the model", out)
+        before = (rs.HOME / self.watch / "config.json").read_bytes()
+        for model in ("agy:", "agy:bad model", "agy:../escape"):
+            with self.subTest(model=model), self.assertRaisesRegex(SystemExit, "bad agy model"):
+                self.switch(model)
+            self.assertEqual((rs.HOME / self.watch / "config.json").read_bytes(), before)
+        with self.assertRaisesRegex(SystemExit, "cannot infer.*runner"):
+            self.switch("agy")
+
+    def test_account_sets_one_antigravity_login_and_shows_it(self):
+        self.switch()
+        ok = rs.subprocess.CompletedProcess(["agy", "models"], 0, stdout="gemini-4-neon-high\n", stderr="")
+        with patch.object(rs.shutil, "which", return_value="/bin/agy"), \
+             patch.object(rs.subprocess, "run", return_value=ok) as run:
+            code, out = self.cli("account", self.watch, "google2")
+        self.assertEqual(code, 0)
+        self.assertEqual(self.config()["agy_account"], "google2")
+        self.assertIn("runs from now on use the Antigravity login google2", out)
+        self.assertIn("watch " + self.watch + ": the Antigravity login google2", out)
+        self.assertIn("logged in", out)
+        self.assertEqual(run.call_args.args[0], ["agy", "models"])
+        self.assertEqual(run.call_args.kwargs["env"]["AGENT_RUN_AGY_ACCOUNT"], "google2")
+        with patch.object(rs.shutil, "which", return_value="/bin/agy"), \
+             patch.object(rs.subprocess, "run", return_value=ok):
+            _, out = self.cli("account", self.watch)
+        self.assertIn("the Antigravity login google2", out)
+        with patch.object(rs.shutil, "which", return_value="/bin/agy"), \
+             patch.object(rs.subprocess, "run", return_value=ok):
+            _, out = self.cli("account", self.watch, "default")
+        self.assertNotIn("agy_account", self.config())
+        self.assertIn("the Antigravity login default", out)
+
+    def test_account_refuses_a_list_and_bad_names(self):
+        self.switch()
+        before = (rs.HOME / self.watch / "config.json").read_bytes()
+        for values, message in ((("google2", "default"), "one Antigravity login"),
+                                (("Google2",), "bad agy account"),
+                                (("bad-name",), "bad agy account")):
+            with self.subTest(values=values), self.assertRaisesRegex(SystemExit, message):
+                self.cli("account", self.watch, *values)
+            self.assertEqual((rs.HOME / self.watch / "config.json").read_bytes(), before)
+
+    def test_run_uses_the_agy_model_account_and_stream_json(self):
+        self.switch()
+        self.set_account("google2")
+        w = rs.Watch(self.watch).load()
+        with patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": "/inherited-account",
+                                     "AGENT_RUN_AGY_ACCOUNT": "inherited-account"}), \
+             patch.object(rs.shutil, "which", return_value="/bin/agy"), \
+             patch.object(rs.engine, "agy_logged_in", return_value=True) as logged_in, \
+             patch.object(rs.engine, "proc_start", return_value="start"), \
+             patch.object(rs.subprocess, "Popen") as popen:
+            popen.return_value.pid = 4242
+            contents = []
+            def capture_stdin(*args, **kwargs):
+                contents.append(kwargs["stdin"].read())
+                return popen.return_value
+            popen.side_effect = capture_stdin
+            log = rs.spawn_run(w, PR1, "agy brief")
+            argv, kw = popen.call_args.args[0], popen.call_args.kwargs
+        self.assertEqual(argv[7:9], ["/bin/sh", "-c"])
+        script, args = argv[9], rs.shlex.split(argv[9])
+        for part in ("--output-format", "stream-json", "--dangerously-skip-permissions"):
+            self.assertIn(part, args)
+        self.assertEqual(args[args.index("--model") + 1], "$1")
+        settings = json.loads(args[args.index("--settings") + 1])
+        self.assertEqual(settings["useG1Credits"], False)
+        self.assertEqual(settings["trustedWorkspaces"], [str(w.dir.resolve())])
+        self.assertIn('-p "$(cat)"', script)
+        self.assertEqual(argv[10:], ["agy", "gemini-4-neon-high"])
+        self.assertEqual(contents, ["agy brief"])
+        self.assertEqual(kw["env"]["AGENT_RUN_AGY_ACCOUNT"], "google2")
+        self.assertEqual(kw["env"]["AGY_CLI_DISABLE_AUTO_UPDATE"], "true")
+        self.assertNotIn("CLAUDE_CONFIG_DIR", kw["env"])
+        self.assertEqual(kw["cwd"], str(w.dir))
+        self.assertTrue(kw["start_new_session"])
+        logged_in.assert_called_once_with("google2")
+        self.assertEqual(log, f"runs/{w.slug(PR1)}/20261023T120000Z.jsonl")
+        self.assertEqual((w.runs / w.slug(PR1) / "20261023T120000Z.brief.md").read_text(), "agy brief")
+        self.assertTrue((w.dir / log).exists())
+        self.assertEqual((w.runs / f"{w.slug(PR1)}.pid").read_text(), f"4242 start\n{PR1}\n")
+
+    def test_missing_or_logged_out_agy_fails_and_notifies(self):
+        self.switch()
+        self.set_account("google2")
+        for found, logged_in, message in ((None, True, "agy is not on PATH"),
+                                          ("/bin/agy", False, "agy CLI is logged out for account google2")):
+            with self.subTest(message=message), patch.object(rs.shutil, "which", return_value=found), \
+                 patch.object(rs.engine, "agy_logged_in", return_value=logged_in), \
+                 patch.object(rs.subprocess, "Popen") as popen:
+                self.notified.clear()
+                w = rs.Watch(self.watch).load()
+                w.prs.pop("_alert", None)
+                w.save()
+                code, out = self.cli("tick", self.watch, spawn=rs.spawn_run)
+                self.assertEqual(code, 5)
+                self.assertIn(message, out)
+                self.assertEqual(len(self.notified), 1)
+                self.assertNotIn("last_run", self.prs()[PR1])
+                popen.assert_not_called()
+
+    def test_login_status_is_cached_per_account_and_errors_allow_runs(self):
+        calls = []
+        def fake_run(cmd, **kw):
+            calls.append((cmd, kw))
+            return rs.subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        real_run = rs.subprocess.run
+        rs.subprocess.run = fake_run
+        try:
+            rs.engine._agy_logged_in = {}
+            self.assertTrue(rs.agy_logged_in("google2"))
+            self.assertTrue(rs.agy_logged_in("google2"))
+            self.assertTrue(rs.agy_logged_in(None))
+        finally:
+            rs.subprocess.run = real_run
+        self.assertEqual([c[0] for c in calls], [["agy", "models"], ["agy", "models"]])
+        self.assertEqual(calls[0][1]["env"]["AGENT_RUN_AGY_ACCOUNT"], "google2")
+        self.assertNotIn("AGENT_RUN_AGY_ACCOUNT", calls[1][1]["env"])
+        for status, expected in ((1, False), (OSError("unavailable"), True),
+                                 (rs.subprocess.TimeoutExpired("agy", 30), True)):
+            with self.subTest(status=status), patch.object(rs.engine, "_agy_logged_in", {}):
+                if isinstance(status, Exception):
+                    with patch.object(rs.subprocess, "run", side_effect=status):
+                        self.assertEqual(rs.agy_logged_in(), expected)
+                else:
+                    with patch.object(rs.subprocess, "run") as run:
+                        run.return_value.returncode = status
+                        self.assertEqual(rs.agy_logged_in(), expected)
+
+    def test_three_successful_agy_runs_do_not_alert(self):
+        events = [{"event": "result", "result": {"status": "SUCCESS", "response": "done"}}]
+        w = rs.Watch(self.watch).load()
+        for stamp in ("20261023T115800Z", "20261023T115900Z", "20261023T120000Z"):
+            log = w.runs / w.slug(PR1) / f"{stamp}.jsonl"
+            log.parent.mkdir(parents=True, exist_ok=True)
+            log.write_text("\n".join(json.dumps(e) for e in events) + "\n")
+        self.assertIsNone(rs.engine.failed_runs_problem(w))
+
+    def test_status_and_list_name_the_agy_account(self):
+        self.switch()
+        self.set_account("google2")
+        for command in ("status", "list", "model"):
+            _, out = self.cli(command, self.watch) if command != "list" else self.cli("list")
+            self.assertIn("reviewer agy gemini-4-neon-high on account google2", out)
+        _, out = self.cli("status", self.watch)
+        self.assertIn("account: the Antigravity login google2", out)
+        self.assertIn("effort from the model", out)
+
+    def test_init_preserves_the_agy_account(self):
+        self.switch()
+        self.set_account("google2")
+        self.cli("init", self.watch, "--target", "acme/app", "--own", "review-bot")
+        self.assertEqual((self.config()["runner"], self.config()["agy_account"]), ("agy", "google2"))
+        name = self.watch + "-new"
+        self.cli("init", name, "--target", "acme/app", "--own", "review-bot",
+                 "--reviewer-model", "agy:gemini-4-neon-high")
+        self.assertEqual(rs.Watch(name).load().config["runner"], "agy")
+        self.assertNotIn("agy_account", rs.Watch(name).load().config)
+
+    def test_brief_names_the_agy_identity(self):
+        self.switch()
+        self.cli("tick", self.watch)
+        self.assertIn("AI reviewer: Antigravity", self.spawned[0][1])
+
+    def test_switching_away_from_agy_records_antigravity_history(self):
+        created = self.config()["created"]
+        with patch.object(rs.engine, "now_utc", return_value=rs.parse_time("2026-10-23T13:00:00Z")):
+            self.switch()
+        self.assertEqual(self.config()["former_agents"],
+                         [{"agent": "Claude", "since": created, "until": "2026-10-23T13:00:00Z"}])
+        with patch.object(rs.engine, "now_utc", return_value=rs.parse_time("2026-10-23T14:00:00Z")):
+            self.cli("model", self.watch, "opus")
+        self.assertEqual(self.config()["former_agents"][-1]["agent"], "Antigravity")
+        self.spawned.clear()
+        self.cli("tick", self.watch)
+        self.assertIn("between 2026-10-23T13:00:00Z and 2026-10-23T14:00:00Z, this watch ran on Antigravity",
+                      self.spawned[0][1])
+
+    def test_a_brief_over_agys_argument_limit_fails_the_start(self):
+        self.switch()
+        w = rs.Watch(self.watch).load()
+        with patch.object(rs.shutil, "which", return_value="/bin/agy"), \
+             patch.object(rs.engine, "agy_logged_in", return_value=True), \
+             patch.object(rs.subprocess, "Popen") as popen:
+            with self.assertRaisesRegex(rs.engine.ScanError, "agy takes it as one argument"):
+                rs.spawn_run(w, PR1, "x" * (rs.engine.AGY_PROMPT_LIMIT + 1))
+            popen.assert_not_called()
+        self.assertFalse((w.runs / w.slug(PR1)).exists())
+
+
 class RunHistory(Base):
     def setUp(self):
         super().setUp()
