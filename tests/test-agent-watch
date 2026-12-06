@@ -673,6 +673,18 @@ class CommandWatch(WatchCase):
         self.assertIn('brief unavailable', out + err)
         self.assertEqual(self.started, [])
 
+    def test_status_shows_failed_to_start_items_and_their_errors(self):
+        self.init('--prepare-cmd', 'exit 7')
+        self.assertEqual(self.tick()[0], 5)
+        _, status, _ = self.cli('status', 'work')
+        self.assertIn('failed to start (1):\n  one: owed (never settled by this watch), command exited 7', status)
+        self.init()
+        self.settings['brief_error'] = 'brief unavailable'
+        self.write()
+        self.assertEqual(self.tick()[0], 5)
+        _, status, _ = self.cli('status', 'work')
+        self.assertIn('failed to start (1):\n  one: owed (never settled by this watch), brief unavailable', status)
+
     def test_failed_batch_counts_as_one_failed_run(self):
         self.init('--max-items-per-run', '3', '--prepare-cmd', 'exit 7')
         self.settings['items'] = [item('one'), item('two'), item('three')]

@@ -1624,6 +1624,39 @@ class Status(Base):
         self.assertIn("ended without settling (1):\n  https://github.com/acme/app/pull/2", out)
         self.assertIn(f"settled, newest first (1):\n  {PR1}: approved at {A[:12]}", out)
 
+    def test_failed_starts_show_in_status_until_their_pr_is_busy(self):
+        with patch.object(self, "spawn", side_effect=FileNotFoundError("claude is not on PATH")):
+            self.assertEqual(self.cli("tick", self.watch)[0], 5)
+        _, out = self.cli("status", self.watch)
+        self.assertIn("failed to start (2):", out)
+        self.assertIn(f"  {PR1}: owed (never reviewed by this watch), claude is not on PATH", out)
+        self.assertIn(f"  {PR2}: owed (never reviewed by this watch), claude is not on PATH", out)
+        with rs.Watch(self.watch).locked() as w:
+            w.prs[PR1]["last_run"] = {"started": rs.iso(rs.now_utc()), "reason": "never reviewed by this watch"}
+            w.save()
+        with patch.object(rs.Watch, "running", side_effect=lambda url: url == PR1), \
+             patch.object(rs.engine, "is_scheduled", return_value=False):
+            _, out = self.cli("status", self.watch)
+        self.assertIn("failed to start (1):", out)
+        self.assertNotIn(f"  {PR1}: owed", out)
+        self.assertIn(f"  {PR2}: owed", out)
+
+    def test_posting_blocked_starts_show_their_reason_in_status(self):
+        with patch.dict(os.environ, {"PR_REVIEW_GH_TOKEN": ""}):
+            self.assertEqual(self.cli("tick", self.watch)[0], 5)
+        _, out = self.cli("status", self.watch)
+        self.assertIn("failed to start (2):", out)
+        self.assertIn(f"  {PR1}: owed (never reviewed by this watch), "
+                      "$PR_REVIEW_GH_TOKEN is unset or empty", out)
+
+    def test_status_renders_tick_state_without_failed_starts(self):
+        self.cli("tick", self.watch)
+        with rs.Watch(self.watch).locked() as w:
+            del w.prs["_tick"]["failed_to_start"]
+            w.save()
+        _, out = self.cli("status", self.watch)
+        self.assertNotIn("failed to start", out)
+
     def test_an_ended_run_drops_out_once_its_pr_leaves_the_listing(self):
         self.cli("tick", self.watch)  # runs start for 1 and 2, and neither settles
         self.listing["acme/app"] = [row(PR1), row(PR2, state="merged")]
@@ -2356,6 +2389,48 @@ class AgyRunner(Base):
                 self.assertEqual(len(self.notified), 1)
                 self.assertNotIn("last_run", self.prs()[PR1])
                 popen.assert_not_called()
+
+    def test_agy_login_failure_detail_reaches_the_tick_and_status(self):
+        self.switch()
+        self.set_account("bogus")
+        p = rs.subprocess.CompletedProcess(["agy", "models"], 1, stdout="",
+                                           stderr="agy: no Antigravity login for account bogus\n")
+        with patch.object(rs.shutil, "which", return_value="/bin/agy"), \
+             patch.object(rs.engine, "_agy_logged_in", {}), \
+             patch.object(rs.engine, "_agy_login_detail", {}), \
+             patch.object(rs.subprocess, "run", return_value=p), \
+             patch.object(rs.subprocess, "Popen") as popen:
+            code, out = self.cli("tick", self.watch, spawn=rs.spawn_run)
+            self.assertEqual(code, 5)
+            self.assertIn("logged out for account bogus "
+                          "(agy: no Antigravity login for account bogus)", out)
+            _, status = self.cli("status", self.watch)
+            self.assertIn("agy: no Antigravity login for account bogus", status)
+            popen.assert_not_called()
+
+    def test_agy_login_failure_without_output_adds_no_empty_detail(self):
+        self.switch()
+        self.set_account("bogus")
+        p = rs.subprocess.CompletedProcess(["agy", "models"], 1, stdout="", stderr="")
+        with patch.object(rs.shutil, "which", return_value="/bin/agy"), \
+             patch.object(rs.engine, "_agy_logged_in", {}), \
+             patch.object(rs.engine, "_agy_login_detail", {}), \
+             patch.object(rs.subprocess, "run", return_value=p), \
+             patch.object(rs.subprocess, "Popen"):
+            _, out = self.cli("tick", self.watch, spawn=rs.spawn_run)
+        self.assertIn("logged out for account bogus;", out)
+        self.assertNotIn("logged out for account bogus ()", out)
+
+    def test_a_patched_logged_out_check_never_shows_stale_detail(self):
+        self.switch()
+        self.set_account("bogus")
+        with patch.object(rs.shutil, "which", return_value="/bin/agy"), \
+             patch.object(rs.engine, "agy_logged_in", return_value=False), \
+             patch.object(rs.engine, "_agy_login_detail", {"bogus": "stale detail"}), \
+             patch.object(rs.subprocess, "Popen"):
+            _, out = self.cli("tick", self.watch, spawn=rs.spawn_run)
+        self.assertIn("logged out for account bogus;", out)
+        self.assertNotIn("stale detail", out)
 
     def test_login_status_is_cached_per_account_and_errors_allow_runs(self):
         calls = []
