@@ -118,9 +118,9 @@ Options:
   --reviewer LOGIN  the AI reviewer's account; its reviews count even
                     without an identity line. Repeatable. Given, only listed
                     accounts' verdicts without a role-qualified identity count.
-                    A role such as (Codex handoff) or (session reviewer) is a
-                    separate reviewer; a model or version such as (Opus 5.5)
-                    still counts. With neither reviewer flag, role verdicts count too.
+                    A role such as (handoff), (session reviewer), or legacy
+                    (Codex handoff) is a separate reviewer; a model or version
+                    qualifier still counts. With neither reviewer flag, role verdicts count too.
                     A role's or another account's identity-line go post alone
                     neither approves nor wakes a readiness wait. An unlisted
                     account's formal approval on the head doesn't approve, but
@@ -303,11 +303,11 @@ CHECKS_SELECTION = """            statusCheckRollup {
 QUERY = QUERY_TEMPLATE.replace("#CHECKS#", CHECKS_SELECTION)
 QUERY_NO_CHECKS = QUERY_TEMPLATE.replace("#CHECKS#", "")
 
-# review-pr's verdicts carry an identity line ("AI reviewer: Claude."); a teammate's
+# review-pr's verdicts carry an identity line ("AI reviewer: <agent>."); a teammate's
 # Approve, or a person merely naming an agent, does not.
 IDENTITY = re.compile(r"\bAI reviewer\b", re.I)
 QUALIFIED_IDENTITY = re.compile(r"\bAI reviewer[ \t]*:[ \t]*[\w-]+(?:\.\w+)*(?:[ \t]+[\w-]+(?:\.\w+)*)*[ \t]*\(([^()\r\n]+)\)", re.I)
-MODEL_QUALIFIER = re.compile(r"\d|\b(?:Opus|Sonnet|Haiku|Fable|Sol|Astra|GPT)\b", re.I)
+MODEL_QUALIFIER = re.compile(r"\d|\b(?:Opus|Sonnet|Haiku|Fable|Sol|Astra|GPT|Gemini|Neon|Hydrogen|Argon|Carbon|Flash|Pro|DeepSeek|GLM|Grok)\b", re.I)
 MERGEABLE_STATES = {"CLEAN", "HAS_HOOKS", "UNSTABLE"}
 GO_SIGNAL = re.compile(r"^\W*(approved|lgtm|ship it)\b|\bAPPROVED\b|\bLGTM\b", re.I)
 NO_GO = re.compile(r"\bnot (yet )?(approv|lgtm)|\bunapprov|\bwithout approv", re.I)

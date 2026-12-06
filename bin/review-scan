@@ -622,7 +622,7 @@ def build_brief(w, r, rec, reason, siblings, now):
                      f"posts from the accounts above signed `AI reviewer: {former['agent']} …` with any model qualifier "
                      "are this watch's own history: count them as yours when finding the head you last reviewed, "
                      "your threads and your covering approval. A role-qualified identity such as "
-                     f"`{former['agent']} (Codex handoff)` stays someone else's, as review-pr's *Whose comment it is* says.")
+                     f"`{former['agent']} (handoff)` (or legacy `(Codex handoff)`) stays someone else's, as review-pr's *Whose comment it is* says.")
     if r.get("filter"):
         lines.append(f"- This target carries a filter: {r['filter']!r}. If the PR falls outside it, settle without reviewing.")
     if r.get("token") and not r.get("posting_fallback"):
@@ -981,7 +981,7 @@ def main(argv=None):
     sub.add_parser("list")
     mod = sub.add_parser("model", help="show or change the model and effort the watch's runs use")
     mod.add_argument("watch")
-    mod.add_argument("model", nargs="?", help="e.g. opus, sonnet, gpt-6-astra or agy:gemini-4-neon-high; selects the CLI automatically")
+    mod.add_argument("model", nargs="?", help="e.g. opus, sonnet, gpt-*, or agy:<model>; selects the CLI automatically")
     mod.add_argument("--effort", choices=["low", "medium", "high", "xhigh", "max"])
     mod.add_argument("--rereview-model", help="optional same-runner model for re-reviews of settled PRs (`none` clears it)")
     nt = sub.add_parser("notify", help="show, set or clear the command that receives the watch's alerts")
