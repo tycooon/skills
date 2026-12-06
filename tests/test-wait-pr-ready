@@ -639,20 +639,21 @@ class Loop(unittest.TestCase):
         self.assertEqual(self.run_main([owed])[0], 14)
 
     def test_role_qualified_posts_from_a_listed_account_are_not_verdicts(self):
-        for qualifier in ("Codex handoff", "session reviewer"):
-            for state in ("COMMENTED", "APPROVED"):
-                post = review("review-bot", state, f"APPROVED. AI reviewer: Claude ({qualifier}). Reviewed {HEAD}.")
-                pr = ready_pr(reviews={"nodes": [post]})
-                self.assertFalse(w.approval_state(pr, {"review-bot"}, lambda *_: False)[0])
-                self.assertTrue(evaluate(pr)[0], "without --reviewer a role's verdict still counts")
-                for mode in ([], ["--until-review"]):
-                    with self.subTest(qualifier=qualifier, state=state, mode=mode):
-                        code, out, waits = self.run_main([pr, pr, ready_pr(headRefOid=OLD)], args=[*mode, "--reviewer", "review-bot"])
-                        self.assertEqual(code, 12, out)
-                        self.assertEqual(len(waits), 2)
+        for qualifier in ("handoff", "Codex handoff", "session reviewer"):
+            for agent in ("Antigravity", "Claude"):
+                for state in ("COMMENTED", "APPROVED"):
+                    post = review("review-bot", state, f"APPROVED. AI reviewer: {agent} ({qualifier}). Reviewed {HEAD}.")
+                    pr = ready_pr(reviews={"nodes": [post]})
+                    self.assertFalse(w.approval_state(pr, {"review-bot"}, lambda *_: False)[0])
+                    self.assertTrue(evaluate(pr)[0], "without --reviewer a role's verdict still counts")
+                    for mode in ([], ["--until-review"]):
+                        with self.subTest(agent=agent, qualifier=qualifier, state=state, mode=mode):
+                            code, out, waits = self.run_main([pr, pr, ready_pr(headRefOid=OLD)], args=[*mode, "--reviewer", "review-bot"])
+                            self.assertEqual(code, 12, out)
+                            self.assertEqual(len(waits), 2)
 
     def test_model_qualified_posts_from_a_listed_account_still_approve(self):
-        for qualifier in ("Opus 5.5", "Opus", "Sonnet", "Haiku", "Fable", "Sol", "Astra", "GPT", "6.1"):
+        for qualifier in ("Opus 5.5", "Opus", "Sonnet", "Haiku", "Fable", "Sol", "Astra", "GPT", "Gemini", "Neon", "Hydrogen", "Argon", "DeepSeek", "GLM", "Grok", "6.1"):
             for state in ("APPROVED", "COMMENTED"):
                 with self.subTest(qualifier=qualifier, state=state):
                     body = f"APPROVED. AI reviewer: Claude ({qualifier}). Reviewed {HEAD}."
@@ -665,10 +666,10 @@ class Loop(unittest.TestCase):
 
     def test_a_fresh_role_go_post_from_a_listed_account_alone_wakes_nobody(self):
         waiting = ready_pr(reviews={"nodes": []})
-        for qualifier in ("Codex handoff", "session reviewer"):
+        for qualifier in ("handoff", "Codex handoff", "session reviewer"):
             for state in ("COMMENTED", "APPROVED"):
                 with self.subTest(qualifier=qualifier, state=state):
-                    body = f"APPROVED. AI reviewer: Claude ({qualifier}). Reviewed {HEAD}."
+                    body = f"APPROVED. AI reviewer: Antigravity ({qualifier}). Reviewed {HEAD}."
                     landed = ready_pr(reviews={"nodes": [review("review-bot", state, body)]})
                     code, out, waits = self.run_main([waiting, landed, landed, ready_pr(headRefOid=OLD)], args=["--reviewer", "review-bot"])
                     self.assertEqual(code, 12, out)
@@ -1281,9 +1282,9 @@ class Loop(unittest.TestCase):
         self.assertEqual(len(waits), 2)
 
     def test_until_review_carried_approval_with_role_qualified_identity_keeps_waiting(self):
-        for qualifier in ("Codex handoff", "session reviewer"):
+        for qualifier in ("handoff", "Codex handoff", "session reviewer"):
             with self.subTest(qualifier=qualifier):
-                body = f"APPROVED. AI reviewer: Claude ({qualifier}). Reviewed {OLD}."
+                body = f"APPROVED. AI reviewer: Antigravity ({qualifier}). Reviewed {OLD}."
                 approve = {**review("review-bot", "APPROVED", body, sha=OLD), "id": "R1"}
                 pr = ready_pr(reviews={"totalCount": 1, "nodes": [approve]},
                               reviewThreads={"totalCount": 1, "nodes": [finding_thread("R1", "src/a.rs", answered=True)]})

@@ -622,7 +622,7 @@ def agy_model(model):
     match = AGY_MODEL.fullmatch(model or "")
     if not match or not AGY_MODEL_ID.fullmatch(match[1]):
         raise SystemExit(f"bad agy model {model!r}: use agy:<model>, with a model id from `agy models` "
-                         "(for example agy:gemini-4-neon-high)")
+                         "(for example agy:<model>)")
     return match[1]
 
 

@@ -2135,7 +2135,7 @@ class CodexRunner(Base):
         self.cli("tick", self.watch)
         brief = self.spawned[0][1]
         for text in (f"between {created} and {first}, this watch ran on Claude", "AI reviewer: Claude", "model qualifier",
-                     "last reviewed", "threads", "covering approval", "(Codex handoff)", "someone else's"):
+                     "last reviewed", "threads", "covering approval", "(handoff)", "(Codex handoff)", "someone else's"):
             self.assertIn(text, brief)
         self.assertIn("review-scan settle", brief)
         with patch.object(rs.engine, "now_utc", return_value=rs.parse_time(second)):
