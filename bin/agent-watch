@@ -132,6 +132,7 @@ RUN_LOG_HEADER_BYTES = 4096
 _logged_in = {}
 _codex_logged_in = None
 _agy_logged_in = {}
+_agy_login_detail = {}
 CHAIN_AFTER = 60
 AGY_PROMPT_LIMIT = 120 * 1024  # agy takes the prompt as one argv string, capped at 128 KiB (MAX_ARG_STRLEN)
 RUNS_TO_KEEP = 10
@@ -831,6 +832,7 @@ def tick(w, a, spawn):
     run_problem = failed_runs_problem(w)
     recent = [t for t in w.prs.get("_runs", []) if parse_time(t) > now - dt.timedelta(hours=24)]
     started, not_started, waiting, started_urls = 0, [], [], []
+    failed_to_start = []
     blocked = {}
     size = cfg.get("max_items_per_run", 1)
     local_reviews = not (cfg.get("source_cmd") or cfg.get("launcher"))
@@ -866,6 +868,7 @@ def tick(w, a, spawn):
             not_started.append(key)
             blocked.setdefault(e.variable, e.problem(w))
             for k, _, reason, _ in batch:
+                failed_to_start.append([k, reason, e.reason])
                 accounting.append(f"{k}: owed ({reason}), run FAILED to start ({e.reason})")
             continue
         if a.dry_run:
@@ -881,6 +884,7 @@ def tick(w, a, spawn):
         except (OSError, ScanError, subprocess.SubprocessError) as e:
             not_started.append(key)
             for k, _, reason, _ in batch:
+                failed_to_start.append([k, reason, str(e)])
                 accounting.append(f"{k}: owed ({reason}), run FAILED to start ({e})")
             continue
         if local_reviews:
@@ -953,7 +957,7 @@ def tick(w, a, spawn):
         kept_urls = set(listed) | {k for k in (w.prs.get("_tick") or {}).get("kept_urls", [])
                                    if any(SOURCE.covers(spec, k) for spec in failed)}
         w.prs["_tick"] = {"at": iso(now), "kept": len(listed), "started": started, "started_urls": started_urls,
-                          "waiting": waiting, "kept_urls": sorted(kept_urls),
+                          "waiting": waiting, "kept_urls": sorted(kept_urls), "failed_to_start": failed_to_start,
                           "account_waiting": [[key, reason] for key, _, reason, _ in owed] if account_wait else []}
         if cfg.get("source_cmd"):
             w.prs["_tick"].update(accounting=accounting, held=held)
@@ -1243,8 +1247,17 @@ def agy_logged_in(account=None):
         try:
             p = subprocess.run(["agy", "models"], capture_output=True, text=True, timeout=30, env=agy_env(account))
             _agy_logged_in[key] = p.returncode == 0
+            if p.returncode == 0:
+                _agy_login_detail.pop(key, None)
+            else:
+                lines = (p.stderr or p.stdout or "").strip().splitlines()
+                if lines:
+                    _agy_login_detail[key] = lines[0].strip()
+                else:
+                    _agy_login_detail.pop(key, None)
         except (OSError, subprocess.SubprocessError):
             _agy_logged_in[key] = True
+            _agy_login_detail.pop(key, None)
     return _agy_logged_in[key]
 
 
@@ -1553,10 +1566,14 @@ def spawn_run(w, url, brief, model=None):
             if len(brief.encode()) > AGY_PROMPT_LIMIT:
                 raise ScanError(f"the brief is {len(brief.encode())} bytes; agy takes it as one argument, "
                                 f"which must stay under {AGY_PROMPT_LIMIT} bytes. Shorten the brief.")
-            if not agy_logged_in(agy_account(cfg)):
+            acct = agy_account(cfg)
+            if not agy_logged_in(acct):
+                key = acct or "default"
+                detail = _agy_login_detail.get(key) if _agy_logged_in.get(key) is False else None
                 raise PermissionError(
                     "the agy CLI is logged out"
-                    + (f" for account {agy_account(cfg)}" if agy_account(cfg) else "")
+                    + (f" for account {acct}" if acct else "")
+                    + (f" ({detail})" if detail else "")
                     + "; sign that Antigravity login in on this host, or reseed it with the devbox role's "
                       "`devbox-agy-reseed` tag")
         else:
@@ -1956,6 +1973,11 @@ def cmd_status(a, limit=15):
             print(f"  {line}")
     busy = {u for u, r in prs.items() if w.running(u) or (r.get("settled") and tick and r["settled"]["at"] >= tick["at"])}
     waiting = [f"{u}: {why}" for u, why in (tick or {}).get("waiting", []) if u not in busy]
+    failed_to_start = [
+        f"{key}: owed ({reason}), {error}"
+        for key, reason, error in (tick or {}).get("failed_to_start", [])
+        if key not in busy
+    ]
     settled = [line for _, line in sorted(settled, reverse=True)]
 
     def section(title, lines):
@@ -1968,6 +1990,7 @@ def cmd_status(a, limit=15):
             print(f"  … and {len(lines) - limit} more")
 
     section("running", running)
+    section("failed to start", failed_to_start)
     section("waiting for a slot", waiting)
     section("waiting for a Claude account", [f"{key}: owed ({reason}), {accounts_waiting(w) or 'account available; next tick retries'}"
                                             for key, reason in (tick or {}).get("account_waiting", []) if key not in busy])
