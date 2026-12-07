@@ -23,7 +23,7 @@ You are usually called at the end of the session that built and shipped the chan
 
 The pull is to sweep every historical dashboard and standing issue instead. That answers a different question. Any busy system carries a standing rate of failing jobs, slow queries and exceptions that predate today's release and will outlive it, and a report full of them is noise the user has to filter — with the one regression that actually *is* yours buried somewhere inside it.
 
-So turn the diff into a short list of surfaces before you go looking, covering every sibling subsystem, consumer, or protocol family a wide change touched (not only the primary bottleneck you were fixing), then check each one:
+So turn the diff into a short list of surfaces before you go looking, covering every sibling subsystem, consumer, or integration a wide change touched (not only the primary bottleneck you were fixing), then check each one:
 
 - **Request paths** — the routes, controllers and actions it touches: error rate, status codes, latency.
 - **Background work** — the jobs and consumers it touches or enqueues: failures, retries, queue depth.
