@@ -9,11 +9,13 @@ A feature or bugfix has been deployed to production. Check alerts, structured er
 
 ## Start with the fleet health floor
 
-Before diving into narrow change-specific gauges, run the repository's post-deploy health script or checklist if one exists, and always verify three fleet-level signals over the window since rollout started:
+Before diving into narrow change-specific gauges, run the repository's post-deploy health script or checklist if one exists, and always verify five fleet-level signals over the window since rollout started:
 
 - **New alerts since rollout** — query the alert system, alert manager, or alert history for alerts that started firing or occurred at or after rollout, separated from pre-existing standing alerts. A newly firing alert on a sibling subsystem is a release finding even when you did not expect that subsystem to be affected.
 - **Structured error counts and logs** — check error-rate metrics, the error tracker, and structured log queries filtered by severity field, comparing `[rollout, now]` against an equal pre-deploy baseline window. **Never rely on ad-hoc plain-text `grep` (such as `ERROR` or `level=error`) over raw container stdout as an error gate:** structured JSON logs encode severity as a field and silently return zero matches during an error storm. Whenever you inspect raw logs directly, read one sample line first to confirm the actual format.
 - **Workload health** — verify running revisions, pod or process readiness, crash loops, OOM kills, and restarts since rollout.
+- **Outbound side-effects and retry/spam loops** — compare outbound writes, dispatched transactions, messages, webhooks, or automated retry/cancellation actions over `[rollout, now]` against an equal pre-deploy baseline across all queues, shards, or targets (not only the slice the diff touched). Watch for sudden volume spikes, repeated sends or cancellations against the same target or sequence key, stuck in-flight items, or escalating retry fees/costs.
+- **Queue saturation and dropped work** — check worker/driver queue depths and dropped-command or dropped-event counters across the fleet; a saturated queue silently dropping feedback events can trigger runaway outbound retries even when the release did not change the sender directly.
 
 **Fail closed on unreachable sources.** If an alert system, metric store, error tracker, or log store cannot be reached or returns an error, report it as unchecked rather than treating it as zero errors or signing off cleanly.
 
