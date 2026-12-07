@@ -5,15 +5,25 @@ description: "Check production health after a deployment, scoped to the change s
 
 # Check After Deploy
 
-A feature or bugfix has been deployed to production. Check the logs, metrics, error tracker, and database (and anything else relevant) to surface any issues the release may have introduced, then give the user a report.
+A feature or bugfix has been deployed to production. Check alerts, structured error signals, workload health, metrics, and data (and anything else relevant) to surface any issues the release may have introduced, then give the user a report.
+
+## Start with the fleet health floor
+
+Before diving into narrow change-specific gauges, run the repository's post-deploy health script or checklist if one exists, and always verify three fleet-level signals over the window since rollout started:
+
+- **New alerts since rollout** — query the alert system, alert manager, or alert history for alerts that started firing or occurred at or after rollout, separated from pre-existing standing alerts. A newly firing alert on a sibling subsystem is a release finding even when you did not expect that subsystem to be affected.
+- **Structured error counts and logs** — check error-rate metrics, the error tracker, and structured log queries filtered by severity field, comparing `[rollout, now]` against an equal pre-deploy baseline window. **Never rely on ad-hoc plain-text `grep` (such as `ERROR` or `level=error`) over raw container stdout as an error gate:** structured JSON logs encode severity as a field and silently return zero matches during an error storm. Whenever you inspect raw logs directly, read one sample line first to confirm the actual format.
+- **Workload health** — verify running revisions, pod or process readiness, crash loops, OOM kills, and restarts since rollout.
+
+**Fail closed on unreachable sources.** If an alert system, metric store, error tracker, or log store cannot be reached or returns an error, report it as unchecked rather than treating it as zero errors or signing off cleanly.
 
 ## Scope the check to what shipped
 
-You are usually called at the end of the session that built and shipped the change, so you already know what went out: the diff you wrote, the PR you merged, the migration that went with it. **That change is the scope of the check** — check what it touches, and leave the rest of production alone.
+You are usually called at the end of the session that built and shipped the change, so you already know what went out: the diff you wrote, the PR you merged, the migration that went with it. **After clearing the fleet health floor above, scope the deep dive to what shipped** — check every surface it touches, and leave unrelated standing noise alone.
 
-The pull is to sweep everything instead: the error tracker's top issues, every dashboard, anything that looks wrong. That answers a different question. Any busy system carries a standing rate of failing jobs, slow queries and exceptions that predate today's release and will outlive it, and a report full of them is noise the user has to filter — with the one regression that actually *is* yours buried somewhere inside it.
+The pull is to sweep every historical dashboard and standing issue instead. That answers a different question. Any busy system carries a standing rate of failing jobs, slow queries and exceptions that predate today's release and will outlive it, and a report full of them is noise the user has to filter — with the one regression that actually *is* yours buried somewhere inside it.
 
-So go the other way round. Turn the diff into a short list of surfaces before you go looking, then check each one:
+So turn the diff into a short list of surfaces before you go looking, covering every sibling subsystem, consumer, or protocol family a wide change touched (not only the primary bottleneck you were fixing), then check each one:
 
 - **Request paths** — the routes, controllers and actions it touches: error rate, status codes, latency.
 - **Background work** — the jobs and consumers it touches or enqueues: failures, retries, queue depth.
@@ -30,6 +40,8 @@ And check that the change *works*, not only that nothing caught fire around it. 
 "It's broken" and "the release broke it" are different claims, and only the second is what the user asked about. Before you report anything, establish that it is new: time-bound every query to the deploy, and compare against the same window before it. An exception that was firing at the same rate yesterday isn't yours — it may still deserve a mention, but not as a release regression. When the deploy rolled out gradually, compare against the instances, region or cohort that haven't got it yet.
 
 This cuts both ways: a familiar-looking error class that has suddenly started carrying your new file in its stack trace *is* yours, however long it has existed.
+
+A point-in-time read right after rollout misses periodic jobs, staleness checks, and rate-based alerts. Let a reasonable soak window elapse so periodic passes and short alert windows can evaluate, compare post-deploy error counts against an equal pre-deploy window so brand-new errors surface immediately even before an hourly alert threshold trips, and schedule a follow-up check (or call the surface out as unexercised) when a touched path has not seen traffic yet.
 
 ## When you don't know what shipped
 
