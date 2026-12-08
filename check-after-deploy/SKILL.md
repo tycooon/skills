@@ -49,6 +49,14 @@ Sometimes the session carries no such context — a fresh session, or a user who
 
 Only when the release genuinely can't be pinned down do you check everything: sweep the error tracker, the dashboards and the logs broadly over the window since the deploy, still weighing what is new in that window above what has always been there. Say in the report that this is what you did and why, so the user can hand you the missing context and get the narrow check instead.
 
+## Automatic rollback on major regressions
+
+When a post-deploy check detects a major regression clearly introduced by the release — such as an active uncontested spend/transaction/retry burn loop, crash-looping or unready workloads, or a severe newly introduced error storm — check whether the repository grants standing authorization to roll back without waiting for human approval.
+
+- If the repository grants standing auto-rollback authorization, execute its sanctioned rollback procedure immediately (cancelling any queued forward rollout first, targeting the last known healthy pre-deploy revision, and leaving automatic deploys held until explicit owner resumption), verify post-rollback health, and report the rollback and evidence to the user.
+- Distinguish real regressions from normal high-load or contested-traffic activity (for example, expected traffic bursts or legitimate competitive races) before triggering a rollback.
+- If the repository does not grant standing rollback authorization, stop any non-destructive follow-up work, present the evidence, and recommend an immediate rollback for the user's approval.
+
 ## The report
 
 Lead with the verdict on the release: healthy or not, and doing what it was meant to do or not. Always include the current UTC time when the check ran (for example `YYYY-MM-DD HH:MM UTC`) alongside the rollout time or observation window so the reader can tell how fresh the report is and how long the release had soaked. Then list the findings, each with what you saw, when it started, and what ties it to the change. Don't pad the report with everything that came back clean.
