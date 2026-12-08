@@ -103,6 +103,8 @@ Draft the full new summary and description at the same time and show them to the
 
 Show the user the comment and post it **only after they say so**. Look first for an analysis comment from an earlier run: update that one rather than adding a second.
 
+A separate defect the check turned up beside the ticket's subject doesn't wait for step 2: no open decision changes it, and while it lives only in a comment nobody owns it. Show the user its text next to the comment, create it on the same go, link it to the ticket, and name its key in the comment.
+
 ## Step 2: the rewrite
 
 Run it when the user comes back to the ticket. Read the replies since the comment and sort the decisions into answered and open. An answer the user gives in the session counts; put it into the ticket with the rewrite, so it isn't only in the chat.
@@ -119,6 +121,6 @@ The rewrite:
 - **The author's content otherwise unchanged.** Don't restyle what was correct, and keep the links and attachments.
 - **The summary** names the real subject once the analysis has moved it.
 
-Show the user the final text as a preview, together with the text of any follow-up ticket the analysis called for (a separate bug, the other half of a split), and write only on their go. Create and link the follow-up first, so the rewrite and the comment can name its key. Then write the ticket, post one line on it saying what changed, and read it back to confirm the fields took.
+Show the user the final text as a preview, together with the text of any follow-up ticket the answers called for (the other half of a split, a task a decision created), and write only on their go. Create and link the follow-up first, so the rewrite and the comment can name its key. Then write the ticket, post one line on it saying what changed, and read it back to confirm the fields took.
 
 Don't move the ticket's status or assign it unless the user asks.
