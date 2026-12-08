@@ -177,6 +177,7 @@ Options:
 
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
@@ -2087,7 +2088,7 @@ def iso(t):
     return datetime.fromtimestamp(t, timezone.utc).isoformat().replace("+00:00", "Z")
 
 
-def main(argv=None, now=time.time, sleep=time.sleep):
+def main(argv=None, now=time.time, sleep=time.sleep, env=None):
     parser = argparse.ArgumentParser(add_help=True, description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("url")
     parser.add_argument("--head")
@@ -2109,6 +2110,14 @@ def main(argv=None, now=time.time, sleep=time.sleep):
     parser.add_argument("--merge-rfc", action="store_true",
                         help="with --merge, allow merging an [RFC] PR; pass only when the owner asked, in the session, for this RFC to be merged")
     args = parser.parse_args(argv)
+    headless_job = (os.environ if env is None else env).get("AGENT_RUN_JOB", "").strip()
+    if headless_job:
+        print(
+            f"error: wait-pr-ready is refused inside a headless delegated coding run "
+            f"(AGENT_RUN_JOB={headless_job}); push your changes and exit so the caller handles reviews, CI, and merges externally.",
+            file=sys.stderr,
+        )
+        return 2
     ai_reviewers = {login_key(login) for login in args.reviewer}
     human_reviewers = {login_key(login) for login in args.human_reviewer}
     overlap = ai_reviewers & human_reviewers
