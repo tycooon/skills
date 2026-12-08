@@ -9,13 +9,13 @@ A ticket has been written by an analyst, a product owner or support, and nobody 
 
 It runs in two steps, and the second never starts by itself:
 
-1. **Comment.** Post one comment: a verdict, the planned changes to the description, the decisions still open. The ticket's fields stay untouched.
+1. **Comment.** Post one comment: a verdict, a short summary, the planned changes to the description, the decisions still open. The ticket's fields stay untouched.
 2. **Rewrite.** After the user approves the planned changes in the session and the decisions are answered, rewrite the summary and description, then say in one line what changed.
 
 The comment has two readers, the ticket's author and the developer who will take it. Three rules follow, and they win over everything below.
 
-- **Only corrections and decisions.** A claim that checked out is not a finding, and neither is a restatement of what the ticket already says or proposes. No "confirmed", no praise, no summary of the ticket.
-- **One line per item.** No paragraphs, except the short account a wrong premise needs (see step 1). A reader takes in the whole comment without scrolling; when it doesn't fit, the ticket is several tickets and that is the finding.
+- **Only corrections and decisions.** A claim that checked out is not a finding, and neither is a restatement of what the ticket already says or proposes. No "confirmed", no praise, no retelling of the ticket.
+- **Short.** A summary of a few sentences, then one line per item. A reader takes in the whole comment without scrolling; when it doesn't fit, the ticket is several tickets and that is the finding.
 - **Every item is checked first-hand.** A correction carries its number, its window and where it was counted. What you couldn't check is named as unchecked, with who can check it.
 
 Where things are in a given project (tracker access and markup, production read access, the error tracker, data pitfalls) comes from the repository's and the user's own instructions and memory; load the relevant parts before the first query.
@@ -79,7 +79,9 @@ Exactly one:
 ```text
 Verdict: needs answers before dev.
 
-Planned description changes:
+The order is created on pay press, not when the form opens, so the 31 orders without a result are payments that started and did not finish, not a form that failed to load. The mapping itself works, but one case is missing from it and the new category changes where these players are sent next.
+
+Planned description changes (not made yet, we make them once the points below are agreed):
 - Fix: the order is created on pay press, not when the form opens.
 - Recount: 31 of 640 orders without a result (was 27 of 590), 1–7 March.
 - Add: the case the table misses (code 12, 9 orders).
@@ -90,11 +92,11 @@ Decide:
 2. The new category makes these orders retry on another channel. OK? (product owner) Recommend: yes.
 ```
 
-- **Planned description changes** — one line per edit, opening with what kind it is (fix, recount, add, remove, split, rename). State the corrected fact, not merely that something is wrong. Include any field change you plan: type, priority, labels, links.
+- **Summary** — two to five plain sentences right under the verdict: what the check found and what it means for the ticket, so the reader has the picture before the lists. It is the finding, not a retelling of the ticket.
+- **Planned description changes** — the heading says outright that nothing in the ticket has changed yet and the edits follow agreement. Then one line per edit, opening with what kind it is (fix, recount, add, remove, split, rename). State the corrected fact, not merely that something is wrong. Include any field change you plan: type, priority, labels, links.
 - **Decide** — each line is one question, who decides it, and your recommendation. Name the decider with the tracker's user mention, looked up rather than guessed, so they are notified; a role with no person behind it yet stays plain text. A question you can answer from the code or the data is not a decision: answer it and list the answer as a description change. A question for the team's own developers (where to store a value, how to shape a backfill, whether a side finding gets its own bug) stays out of the comment too: settle it with the user in the session before the comment is shown, and list the outcome as a description change. Ask these in the chat as plain text, not in a question dialog. Each one gets the ticket as a link, a few sentences on what the ticket is about, what you found and why a choice is needed, then lettered options (a, b, c) with what each one changes, your recommendation first. The user answers with the letters, without opening the ticket or your draft. The comment asks only people outside the session; a question for another team's developers is one of those and goes in. When a decision changes behaviour elsewhere, say where in the same line.
 - **Unchecked** — a third section, after Decide, when a claim couldn't be verified: one line per claim with who can check it.
-- **When the ticket's picture is wrong** — a re-scoping, another owner, a question the analysis answered — a list of edits doesn't tell the author what is going on. Replace Planned description changes with a short plain account, two or three sentences per point: what actually happens, what that means for the ticket's question, what turned up on the side, what can't be seen from here. End it by saying the description will be rewritten along these lines.
-- Leave out a section that has nothing in it. A ticket that is ready gets one line: the verdict and what was checked.
+- The order is always the same: verdict, summary, planned description changes, Decide, Unchecked. Leave out a section that has nothing in it. A ticket that is ready gets one line: the verdict and what was checked.
 - Write in the ticket's own language, section names included, and in the tracker's own markup.
 
 Draft the full new summary and description at the same time and show them to the user in the session, next to the comment. The draft is what the planned changes add up to; it stays out of the tracker until step 2.
