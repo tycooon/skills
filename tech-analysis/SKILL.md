@@ -67,6 +67,7 @@ Everything here reads. Follow the project's rules for production access, and nev
 Exactly one:
 
 - **Ready for dev** — nothing to correct, nothing to decide.
+- **Ready after corrections** — facts in the description need fixing, nothing to decide.
 - **Needs answers before dev** — the change is right in outline, decisions are open.
 - **Needs re-scoping** — the premise is wrong, or the ticket is several tickets.
 - **Needs another owner** — not a defect in this team's code.
@@ -91,6 +92,7 @@ Decide:
 
 - **Planned description changes** — one line per edit, opening with what kind it is (fix, recount, add, remove, split, rename). State the corrected fact, not merely that something is wrong. Include any field change you plan: type, priority, labels, links.
 - **Decide** — each line is one question, who decides it, and your recommendation. A question you can answer from the code or the data is not a decision: answer it and list the answer as a description change. When a decision changes behaviour elsewhere, say where in the same line.
+- **Unchecked** — a third section, after Decide, when a claim couldn't be verified: one line per claim with who can check it.
 - Leave out a section that has nothing in it. A ticket that is ready gets one line: the verdict and what was checked.
 - Write in the language the project's or the user's instructions set for the tracker, English otherwise, and in the tracker's own markup.
 
@@ -102,7 +104,7 @@ Show the user the comment and post it **only after they say so**. Look first for
 
 Run it when the user comes back to the ticket. Read the replies since the comment and sort the decisions into answered and open. An answer the user gives in the session counts; put it into the ticket with the rewrite, so it isn't only in the chat.
 
-- **Decisions still open** — update the comment to what remains, and stop. A half-rewritten ticket reads as settled.
+- **Decisions still open** — show the user the comment cut down to what remains, update it on their go, and stop. A half-rewritten ticket reads as settled.
 - **All answered, and the user approves the planned changes** — rewrite.
 
 The rewrite:
@@ -114,6 +116,6 @@ The rewrite:
 - **The author's content otherwise unchanged.** Don't restyle what was correct, and keep the links and attachments.
 - **The summary** names the real subject once the analysis has moved it.
 
-Show the user the final text as a preview, and write it only on their go. Then post one line on the ticket saying what changed, and read the ticket back to confirm the fields took. Create a follow-up ticket the analysis called for (a separate bug, the other half of a split) with the same approval, linked to this one.
+Show the user the final text as a preview, together with the text of any follow-up ticket the analysis called for (a separate bug, the other half of a split), and write only on their go. Create and link the follow-up first, so the rewrite and the comment can name its key. Then write the ticket, post one line on it saying what changed, and read it back to confirm the fields took.
 
 Don't move the ticket's status or assign it unless the user asks.
