@@ -20,8 +20,9 @@ The PR description lists what the author already checked. A review earns its kee
 - **Reach.** A fix motivated by one chain, tenant or customer that edits shared code changes it for every caller on that path. List the callers and the inputs each one feeds (ages, sizes, tenants), and check the change against each, not only against the case in its test.
 - **The failure path under the triggering condition.** A degraded state (a throttled provider, a full queue, a slow dependency) is when new paths run. Follow a failure there through the retries and their budget, the error's classification, and the breakers, bans or caches it shares with other paths.
 - **The same decision elsewhere.** Where the codebase already handles the same constraint on another path, the two should agree, or the PR should say why not.
+- **Layering and single ownership.** Check whether the PR puts pure domain, planning, pricing, validation, or state-translation logic inside an I/O shell, transport adapter, CLI wrapper, or test/replay harness instead of the shared core — or adds a second copy of a decision, cache, config parser, or payload builder that already exists on a sibling path (such as live vs replay or another backend). Duplicating business logic across layers or introducing a second source of truth is a blocking **P1** finding even when the PR's own tests pass: extract and share the pure logic in the core rather than letting the two paths drift.
 
-A finding names a concrete failure, these inputs or this state and then this wrong outcome, with the code that produces it. When its severity depends on how much live data or configuration it reaches, and the repo's rules allow read-only access, measure it.
+A finding names a concrete failure — these inputs or this state leading to a wrong outcome, or a concrete layering violation naming the duplicated/misplaced logic and the core that should own it — with the code that produces it. When its severity depends on how much live data or configuration it reaches, and the repo's rules allow read-only access, measure it.
 
 ## What a review posts
 
