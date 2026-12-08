@@ -529,7 +529,7 @@ class Loop(unittest.TestCase):
         out = io.StringIO()
         try:
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(stderr if stderr is not None else io.StringIO()):
-                code = w.main([url, *args], now=lambda: clock[0], sleep=sleep)
+                code = w.main([url, *args], now=lambda: clock[0], sleep=sleep, env={})
         finally:
             (w.read_pr, w.workflow_count, w.recent_checks, w.workflow_runs, w.head_runs,
              w.gl_read_mr, w.gl_workflow_count, w.gl_recent_checks, w.gl_workflow_runs,
@@ -963,6 +963,17 @@ class Loop(unittest.TestCase):
         self.assertEqual(out, "")
         self.assertEqual(waits, [])
         self.assertIn("--merge", err.getvalue())
+
+    def test_refused_inside_headless_delegated_run(self):
+        for extra in ([], ["--merge"]):
+            with self.subTest(extra=extra):
+                out, err = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    code = w.main([URL, *extra], env={"AGENT_RUN_JOB": "job-1"})
+                self.assertEqual(code, 2)
+                self.assertEqual(out.getvalue(), "")
+                self.assertIn("AGENT_RUN_JOB=job-1", err.getvalue())
+                self.assertIn("headless delegated coding run", err.getvalue())
 
     def test_merge_refuses_rfc_title_without_merge_rfc_flag(self):
         rfc = ready_pr(title="[RFC] Redesign the waiter")
@@ -1915,7 +1926,7 @@ class UnreadableChecks(unittest.TestCase):
         w.github_actions_status = lambda: None
         try:
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(stderr):
-                code = w.main([URL, *args], now=lambda: clock[0], sleep=sleep)
+                code = w.main([URL, *args], now=lambda: clock[0], sleep=sleep, env={})
         finally:
             w.gh, w.github_actions_status = original
         return code, out.getvalue(), stderr.getvalue(), waits
@@ -2259,7 +2270,7 @@ class WorkflowTriggerProof(unittest.TestCase):
         w.github_actions_status = status_hint if callable(status_hint) else (lambda: status_hint)
         try:
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(stderr):
-                code = w.main([URL, *args], now=lambda: clock[0], sleep=sleep)
+                code = w.main([URL, *args], now=lambda: clock[0], sleep=sleep, env={})
         finally:
             (w.read_pr, w.workflow_count, w.recent_checks, w.workflow_runs, w.head_runs,
              w.gh, w.github_actions_status) = originals
