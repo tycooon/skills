@@ -87,11 +87,11 @@ Planned description changes:
 
 Decide:
 1. New category for "card not enrolled", or keep the existing one with its retry rule? (product owner) Recommend: new category.
-2. Rewrite the code on old orders in the backfill, or only the category? (tech lead) Recommend: only the category.
+2. The new category makes these orders retry on another channel. OK? (product owner) Recommend: yes.
 ```
 
 - **Planned description changes** — one line per edit, opening with what kind it is (fix, recount, add, remove, split, rename). State the corrected fact, not merely that something is wrong. Include any field change you plan: type, priority, labels, links.
-- **Decide** — each line is one question, who decides it, and your recommendation. Name the decider with the tracker's user mention, looked up rather than guessed, so they are notified; a role with no person behind it yet stays plain text. A question you can answer from the code or the data is not a decision: answer it and list the answer as a description change. When a decision changes behaviour elsewhere, say where in the same line.
+- **Decide** — each line is one question, who decides it, and your recommendation. Name the decider with the tracker's user mention, looked up rather than guessed, so they are notified; a role with no person behind it yet stays plain text. A question you can answer from the code or the data is not a decision: answer it and list the answer as a description change. A question for development (where to store a value, how to shape a backfill, whether a side finding gets its own bug) stays out of the comment too: settle it with the user in the session before the comment is shown, and list the outcome as a description change. The comment asks only people outside the session. When a decision changes behaviour elsewhere, say where in the same line.
 - **Unchecked** — a third section, after Decide, when a claim couldn't be verified: one line per claim with who can check it.
 - Leave out a section that has nothing in it. A ticket that is ready gets one line: the verdict and what was checked.
 - Write in the language the project's or the user's instructions set for the tracker, English otherwise, and in the tracker's own markup.
