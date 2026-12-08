@@ -51,6 +51,6 @@ Only when the release genuinely can't be pinned down do you check everything: sw
 
 ## The report
 
-Lead with the verdict on the release: healthy or not, and doing what it was meant to do or not. Then the findings, each with what you saw, when it started, and what ties it to the change. Don't pad the report with everything that came back clean.
+Lead with the verdict on the release: healthy or not, and doing what it was meant to do or not. Always include the current UTC time when the check ran (for example `YYYY-MM-DD HH:MM UTC`) alongside the rollout time or observation window so the reader can tell how fresh the report is and how long the release had soaked. Then list the findings, each with what you saw, when it started, and what ties it to the change. Don't pad the report with everything that came back clean.
 
 Do say what you *couldn't* check — no metrics on that path, no access to that dashboard, not enough traffic yet to tell — because an unchecked surface silently reads as a healthy one. And if you trip over something seriously wrong that has nothing to do with this release, give it a line of its own, clearly marked as unrelated, rather than swallowing it or filing it as a regression.
