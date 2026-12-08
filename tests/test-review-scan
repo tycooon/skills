@@ -587,7 +587,9 @@ class Settle(Base):
         self.hunks = {"docs/notes.md": [(10, 10, 31)]}
         code, out = self.cli("settle", self.watch, PR1, "--head", B, *SINCE, "--covered-by", A[:12])
         self.assertEqual(code, 6)
-        self.assertIn(f"post a fresh formal approval naming {B}", out)
+        self.assertIn(f"post a fresh approval naming {B}", out)
+        self.assertIn("APPROVED note", out)
+        self.assertNotIn("post a fresh formal approval", out)
         self.assertIn("without --covered-by", out)
         self.activity[PR1] = act(head=B, approvers=("review-bot",))
         code, _ = self.cli("settle", self.watch, PR1, "--head", B, *SINCE)
@@ -1703,6 +1705,191 @@ class TargetToken(Base):
     def test_a_token_for_an_unknown_target_is_refused(self):
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             rs.main(["init", self.watch, "--target", "acme/app", "--own", "x", "--token", "other=VAR"])
+
+
+class TargetRules(Base):
+    def rules_file(self, name, text="Never formally approve; post APPROVED note.\n"):
+        d = Path(TMP.name) / f"rules-{self.id().split('.')[-1]}"
+        d.mkdir(parents=True, exist_ok=True)
+        p = d / name
+        p.write_text(text)
+        return p
+
+    def test_init_stores_expanded_rules_paths_and_rejects_bad_inputs(self):
+        watch_rules = self.rules_file("watch.md", "Watch policy.\n")
+        target_rules = self.rules_file("target.md", "Target policy.\n")
+        rel_target = os.path.join(str(target_rules.parent), ".", target_rules.name)
+        self.cli("init", self.watch, "--target", "acme/app", "--target", "acme/other",
+                 "--own", "review-bot", "--rules", f"acme/app={rel_target}", "--watch-rules", str(watch_rules))
+        cfg = rs.Watch(self.watch).load().config
+        self.assertEqual(cfg["rules"], str(watch_rules.resolve()))
+        by_spec = {t["spec"]: t for t in cfg["targets"]}
+        self.assertEqual(by_spec["acme/app"]["rules"], str(target_rules.resolve()))
+        self.assertIsNone(by_spec["acme/other"]["rules"])
+
+        # Re-init without rules flags clears both.
+        self.cli("init", self.watch, "--target", "acme/app", "--own", "review-bot")
+        cfg = rs.Watch(self.watch).load().config
+        self.assertNotIn("rules", cfg)
+        self.assertIsNone(cfg["targets"][0]["rules"])
+
+        # Unknown SPEC and nonexistent/unreadable paths fail init.
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            rs.main(["init", self.watch, "--target", "acme/app", "--own", "x", "--rules", f"other={target_rules}"])
+        missing = target_rules.parent / "missing.md"
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            rs.main(["init", self.watch, "--target", "acme/app", "--own", "x", "--rules", f"acme/app={missing}"])
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            rs.main(["init", self.watch, "--target", "acme/app", "--own", "x", "--watch-rules", str(missing)])
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            rs.main(["init", self.watch, "--target", "acme/app", "--own", "x", "--watch-rules", str(target_rules.parent)])
+        unreadable = self.rules_file("secret.md", "secret\n")
+        unreadable.chmod(0o000)
+        self.addCleanup(unreadable.chmod, 0o600)
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            rs.main(["init", self.watch, "--target", "acme/app", "--own", "x", "--rules", f"acme/app={unreadable}"])
+
+    def test_brief_inlines_watch_and_target_rules_and_reads_edits_fresh(self):
+        # Baseline brief without rules for comparison.
+        self.cli("tick", self.watch)
+        plain_brief = self.spawned[0][1]
+        self.assertNotIn("Rules for this watch", plain_brief)
+        self.assertNotIn("Rules for this target", plain_brief)
+        self.spawned.clear()
+
+        watch_text = "Watch rule line 1.\nWatch rule line 2.\n"
+        target_text = "Never approve formally; post only APPROVED note.\n"
+        watch_rules = self.rules_file("watch.md", watch_text)
+        target_rules = self.rules_file("target.md", target_text)
+        pr_other = "https://github.com/acme/other/pull/9"
+        self.listing["acme/other"] = [row(pr_other)]
+        self.cli("init", self.watch, "--target", "acme/app", "--target", "acme/other",
+                 "--own", "review-bot", "--rules", f"acme/app={target_rules}", "--watch-rules", str(watch_rules))
+
+        self.cli("tick", self.watch, "--full")
+        briefs = dict(self.spawned)
+        b_app = briefs[PR1]
+        b_other = briefs[pr_other]
+
+        watch_hdr = f"Rules for this watch (from {watch_rules.resolve()}); they override review-pr and this skill where they conflict:"
+        target_hdr = f"Rules for this target (from {target_rules.resolve()}); they override review-pr and this skill where they conflict:"
+        self.assertIn(f"{watch_hdr}\n{watch_text}", b_app)
+        self.assertIn(f"{target_hdr}\n{target_text}", b_app)
+        # Watch-wide appears before target, after the bullet list and before siblings.
+        self.assertLess(b_app.index("- History accounts"), b_app.index(watch_hdr))
+        self.assertLess(b_app.index(watch_hdr), b_app.index(target_hdr))
+        self.assertLess(b_app.index(target_hdr), b_app.index("Other open PRs in this watch"))
+
+        # Target without target rules gets only the watch-wide section.
+        self.assertIn(f"{watch_hdr}\n{watch_text}", b_other)
+        self.assertNotIn("Rules for this target", b_other)
+
+        # Edits made after init apply on the next tick without re-init.
+        edited_text = "Updated target policy after init.\n"
+        target_rules.write_text(edited_text)
+        self.spawned.clear()
+        self.cli("tick", self.watch, "--full")
+        b_app2 = dict(self.spawned)[PR1]
+        self.assertIn(edited_text, b_app2)
+        self.assertNotIn(target_text, b_app2)
+
+    def test_missing_or_oversized_rules_blocks_only_affected_target(self):
+        pr_other = "https://github.com/acme/other/pull/9"
+        self.listing["acme/other"] = [row(pr_other)]
+        target_rules = self.rules_file("target.md", "Target rule.\n")
+        self.cli("init", self.watch, "--target", "acme/app", "--target", "acme/other",
+                 "--own", "review-bot", "--rules", f"acme/app={target_rules}")
+
+        # Boundary: exactly 16 KiB succeeds.
+        exact = "a" * rs.RULES_MAX_BYTES
+        target_rules.write_text(exact)
+        code, _ = self.cli("tick", self.watch)
+        self.assertEqual(code, 0)
+        self.assertEqual(len(self.spawned), 3)
+        self.assertIn(exact, dict(self.spawned)[PR1])
+
+        # Over 16 KiB: target PRs are not launched, problem names path, other target still runs.
+        target_rules.write_text("b" * (rs.RULES_MAX_BYTES + 1))
+        self.spawned.clear()
+        self.notified.clear()
+        code, out = self.cli("tick", self.watch)
+        self.assertEqual(code, 5)
+        self.assertEqual([u for u, _ in self.spawned], [pr_other])
+        resolved = str(target_rules.resolve())
+        self.assertIn(resolved, out)
+        self.assertIn(resolved, self.prs()["_alert"]["problem"])
+        self.assertTrue(any(resolved in msg for msg in self.notified))
+        _, status = self.cli("status", self.watch)
+        self.assertIn(resolved, status)
+
+        # Missing file at brief time: dry-run reports it, real tick blocks target and notifies, other target runs.
+        target_rules.unlink()
+        self.spawned.clear()
+        self.notified.clear()
+        _, dry = self.cli("tick", self.watch, "--dry-run")
+        self.assertIn("would not start a run", dry)
+        self.assertIn(resolved, dry)
+        code, out = self.cli("tick", self.watch)
+        self.assertEqual(code, 5)
+        self.assertEqual([u for u, _ in self.spawned], [pr_other])
+        self.assertIn(resolved, out)
+        self.assertIn(resolved, self.prs()["_alert"]["problem"])
+        self.assertTrue(any(resolved in msg for msg in self.notified))
+
+        # Restoring the file lets the target run again.
+        target_rules.write_text("Restored.\n")
+        self.spawned.clear()
+        code, _ = self.cli("tick", self.watch)
+        self.assertEqual(code, 0)
+        self.assertEqual({u for u, _ in self.spawned}, {PR1, PR2, pr_other})
+
+    def test_missing_watch_rules_blocks_all_targets_and_notifies_once(self):
+        pr_other = "https://github.com/acme/other/pull/9"
+        self.listing["acme/other"] = [row(pr_other)]
+        watch_rules = self.rules_file("watch.md", "Watch rule.\n")
+        self.cli("init", self.watch, "--target", "acme/app", "--target", "acme/other",
+                 "--own", "review-bot", "--watch-rules", str(watch_rules))
+        watch_rules.unlink()
+        self.notified.clear()
+        code, out = self.cli("tick", self.watch)
+        self.assertEqual(code, 5)
+        self.assertEqual(self.spawned, [])
+        resolved = str(watch_rules.resolve())
+        self.assertIn(resolved, out)
+        self.assertIn(resolved, self.prs()["_alert"]["problem"])
+        self.assertEqual(len(self.notified), 1)
+        self.assertIn(resolved, self.notified[0])
+
+    def test_status_and_list_show_rules_paths_and_exit6_is_neutral(self):
+        watch_rules = self.rules_file("watch.md", "Watch rule.\n")
+        target_rules = self.rules_file("target.md", "Target rule.\n")
+        self.cli("init", self.watch, "--target", "acme/app", "--own", "review-bot",
+                 "--rules", f"acme/app={target_rules}", "--watch-rules", str(watch_rules))
+        _, status = self.cli("status", self.watch)
+        self.assertIn(f"watch rules: {watch_rules.resolve()}", status)
+        self.assertIn(f"(rules: {target_rules.resolve()})", status)
+        _, listing = self.cli("list")
+        self.assertIn(f"watch rules: {watch_rules.resolve()}", listing)
+        self.assertIn(f"(rules: {target_rules.resolve()})", listing)
+
+        self.cli("tick", self.watch)
+        brief = self.spawned[0][1]
+        self.assertIn("post the verdict review-pr and the rules above allow", brief)
+        self.assertIn("only the APPROVED note", brief)
+        self.assertNotIn("a fresh formal approval naming the head", brief)
+
+    def test_legacy_config_without_rules_keys_runs_unchanged(self):
+        w = rs.Watch(self.watch).load()
+        w.config.pop("rules", None)
+        for t in w.config["targets"]:
+            t.pop("rules", None)
+        rs.write_json(w.dir / "config.json", w.config)
+        code, _ = self.cli("tick", self.watch)
+        self.assertEqual(code, 0)
+        self.assertEqual(len(self.spawned), 2)
+        self.assertNotIn("Rules for this", self.spawned[0][1])
+        _, status = self.cli("status", self.watch)
+        self.assertNotIn("rules:", status)
 
 
 class ChainedTick(Base):
