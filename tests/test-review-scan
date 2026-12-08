@@ -1727,11 +1727,31 @@ class TargetRules(Base):
         self.assertEqual(by_spec["acme/app"]["rules"], str(target_rules.resolve()))
         self.assertIsNone(by_spec["acme/other"]["rules"])
 
-        # Re-init without rules flags clears both.
-        self.cli("init", self.watch, "--target", "acme/app", "--own", "review-bot")
+        # Re-init without rules flags keeps watch-wide and retained targets' rules.
+        self.cli("init", self.watch, "--target", "acme/app", "--target", "acme/other", "--own", "review-bot")
+        cfg = rs.Watch(self.watch).load().config
+        self.assertEqual(cfg["rules"], str(watch_rules.resolve()))
+        by_spec = {t["spec"]: t for t in cfg["targets"]}
+        self.assertEqual(by_spec["acme/app"]["rules"], str(target_rules.resolve()))
+        self.assertIsNone(by_spec["acme/other"]["rules"])
+
+        # Re-init with `none` clears watch-wide and named target rules.
+        self.cli("init", self.watch, "--target", "acme/app", "--target", "acme/other", "--own", "review-bot",
+                 "--rules", "acme/app=none", "--watch-rules", "NONE")
         cfg = rs.Watch(self.watch).load().config
         self.assertNotIn("rules", cfg)
         self.assertIsNone(cfg["targets"][0]["rules"])
+
+        # Dropping a target drops its rules, even if that target is added back later.
+        self.cli("init", self.watch, "--target", "acme/app", "--target", "acme/other", "--own", "review-bot",
+                 "--rules", f"acme/app={target_rules}", "--watch-rules", str(watch_rules))
+        self.cli("init", self.watch, "--target", "acme/other", "--own", "review-bot")
+        cfg = rs.Watch(self.watch).load().config
+        self.assertEqual(cfg["rules"], str(watch_rules.resolve()))
+        self.assertEqual([t["spec"] for t in cfg["targets"]], ["acme/other"])
+        self.cli("init", self.watch, "--target", "acme/app", "--target", "acme/other", "--own", "review-bot")
+        by_spec = {t["spec"]: t for t in rs.Watch(self.watch).load().config["targets"]}
+        self.assertIsNone(by_spec["acme/app"]["rules"])
 
         # Unknown SPEC and nonexistent/unreadable paths fail init.
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):

@@ -401,10 +401,25 @@ def read_rules(path):
 
 def cmd_init(a):
     w = engine.Watch(a.watch)
+    previous = w.load().config if (w.dir / "config.json").exists() else {}
+    prev_rules = {t["spec"]: t.get("rules") for t in previous.get("targets", [])}
     filters = per_target(a, "filter", "TEXT")
     tokens = per_target(a, "token", "ENV_VAR")
-    rules = {spec: resolve_rules_path(path) for spec, path in per_target(a, "rules", "PATH").items()}
-    watch_rules = resolve_rules_path(a.watch_rules) if a.watch_rules is not None else None
+    rules_arg = per_target(a, "rules", "PATH")
+    rules = {}
+    for t in a.target:
+        if t in rules_arg:
+            val = rules_arg[t]
+            rules[t] = None if val.lower() == "none" else resolve_rules_path(val)
+        elif t in prev_rules:
+            rules[t] = prev_rules[t]
+    watch_rules = a.watch_rules
+    if watch_rules is None:
+        watch_rules = previous.get("rules")
+    elif watch_rules.lower() == "none":
+        watch_rules = None
+    else:
+        watch_rules = resolve_rules_path(watch_rules)
     source = {
         "targets": [
             {"spec": t, "filter": filters.get(t), "token": tokens.get(t), "rules": rules.get(t)}
@@ -416,9 +431,9 @@ def cmd_init(a):
     if watch_rules is not None:
         source["rules"] = watch_rules
     notify_cmd = a.notify_cmd
-    if notify_cmd is None and (w.dir / "config.json").exists():  # re-init keeps the existing command
-        notify_cmd = w.load().config.get("notify_cmd")
-    elif notify_cmd is not None and notify_cmd.lower() == "none":  # `none` clears it, as in `notify`
+    if notify_cmd is None:  # re-init keeps the existing command
+        notify_cmd = previous.get("notify_cmd")
+    elif notify_cmd.lower() == "none":  # `none` clears it, as in `notify`
         notify_cmd = None
     if notify_cmd:
         source["notify_cmd"] = notify_cmd
@@ -1012,9 +1027,9 @@ def main(argv=None):
     i.add_argument("--token", action="append",
                    help="SPEC=ENV_VAR: the variable holding this target's posting token, when the default reviewer-bot one can't post there")
     i.add_argument("--rules", action="append",
-                   help="SPEC=PATH: a rules file whose text is inlined into briefs for this target")
+                   help="SPEC=PATH: a rules file whose text is inlined into briefs for this target (`none` clears it; existing targets keep theirs)")
     i.add_argument("--watch-rules",
-                   help="PATH: a rules file whose text is inlined into briefs for every target in this watch")
+                   help="PATH: a rules file whose text is inlined into briefs for every target in this watch (`none` clears it; existing watches keep theirs)")
     i.add_argument("--reviewer-model", help="model selects Claude, Codex or agy automatically; agy models are agy:<id> (default: opus; existing watches keep their model)")
     i.add_argument("--rereview-model", help="optional same-runner model for re-reviews of PRs already settled by this watch (`none` clears it; existing watches keep theirs)")
     i.add_argument("--notify-cmd", help="shell command that receives each new problem's text on stdin, in addition to the desktop notification and stderr (`none` clears it; existing watches keep theirs)")
