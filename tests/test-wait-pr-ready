@@ -1797,7 +1797,7 @@ class Loop(unittest.TestCase):
         w.gl_read_mr = lambda *_: next(reads)
         try:
             with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()):
-                code = w.main([GL_URL, "--reviewer", "review-bot"], now=lambda: w.ts("2026-10-15T10:00:00Z"), sleep=lambda s: None)
+                code = w.main([GL_URL, "--reviewer", "review-bot"], now=lambda: w.ts("2026-10-15T10:00:00Z"), sleep=lambda s: None, env={})
         finally:
             w.gl_read_mr = original
         self.assertEqual(code, 0, out.getvalue())
@@ -1805,7 +1805,7 @@ class Loop(unittest.TestCase):
 
     def test_other_urls_are_unsupported(self):
         with contextlib.redirect_stderr(io.StringIO()):
-            self.assertEqual(w.main(["https://bitbucket.org/acme/app/pull-requests/7"]), 2)
+            self.assertEqual(w.main(["https://bitbucket.org/acme/app/pull-requests/7"], env={}), 2)
         self.assertEqual(w.parse_gitlab_url("https://gitlab.example.com/grp/sub/app/-/merge_requests/7"),
                          ("gitlab.example.com", "grp/sub/app", 7))
         self.assertIsNone(w.parse_gitlab_url(URL))
