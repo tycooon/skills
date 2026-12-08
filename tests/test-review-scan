@@ -1768,6 +1768,12 @@ class TargetRules(Base):
         self.addCleanup(unreadable.chmod, 0o600)
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             rs.main(["init", self.watch, "--target", "acme/app", "--own", "x", "--rules", f"acme/app={unreadable}"])
+        oversized = self.rules_file("oversized.md", "x" * (rs.RULES_MAX_BYTES + 1))
+        for flag in ("--rules", "--watch-rules"):
+            arg = f"acme/app={oversized}" if flag == "--rules" else str(oversized)
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as ctx:
+                rs.main(["init", self.watch, "--target", "acme/app", "--own", "x", flag, arg])
+            self.assertIn("limit", str(ctx.exception))
 
     def test_brief_inlines_watch_and_target_rules_and_reads_edits_fresh(self):
         # Baseline brief without rules for comparison.

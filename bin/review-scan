@@ -363,7 +363,7 @@ def per_target(a, option, what):
 RULES_MAX_BYTES = 16 * 1024
 
 
-def _read_rules_text(path, check_size=True):
+def _read_rules_text(path):
     p = Path(path)
     try:
         if not p.is_file():
@@ -371,7 +371,7 @@ def _read_rules_text(path, check_size=True):
         data = p.read_bytes()
     except OSError as e:
         raise ValueError(f"rules file {path} is unreadable: {e}") from None
-    if check_size and len(data) > RULES_MAX_BYTES:
+    if len(data) > RULES_MAX_BYTES:
         raise ValueError(f"rules file {path} is {len(data)} bytes, exceeding the {RULES_MAX_BYTES}-byte limit")
     try:
         return data.decode("utf-8")
@@ -385,7 +385,7 @@ def resolve_rules_path(raw):
         raise SystemExit("rules path must not be empty")
     path = Path(raw).expanduser().resolve()
     try:
-        _read_rules_text(path, check_size=False)
+        _read_rules_text(path)
     except ValueError as e:
         raise SystemExit(str(e)) from None
     return str(path)
@@ -394,7 +394,7 @@ def resolve_rules_path(raw):
 def read_rules(path):
     """Read a rules file at `path`; raise RunBlocked if missing, unreadable, invalid UTF-8, or over 16 KiB."""
     try:
-        return _read_rules_text(path, check_size=True)
+        return _read_rules_text(path)
     except ValueError as e:
         raise engine.RunBlocked(f"rules:{path}", str(e)) from None
 
