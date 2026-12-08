@@ -2,6 +2,7 @@
 """Drive a review-scan watch without a long-running agent session.
 
   review-scan init <watch> --target SPEC... [--filter SPEC=TEXT]... [--token SPEC=ENV_VAR]...
+                   [--rules SPEC=PATH]... [--watch-rules PATH]
                    [--reviewer-model MODEL] [--rereview-model MODEL] [--effort LEVEL]
                    [--notify-cmd CMD] --own LOGIN... [--max-parallel N] [--dormant-days N]
   review-scan tick <watch> [--full] [--only PR_URL] [--dry-run]
@@ -359,16 +360,80 @@ def per_target(a, option, what):
     return out
 
 
+RULES_MAX_BYTES = 16 * 1024
+
+
+def _read_rules_text(path):
+    p = Path(path)
+    try:
+        if not p.is_file():
+            raise ValueError(f"rules file {path} is missing or not a regular file")
+        data = p.read_bytes()
+    except OSError as e:
+        raise ValueError(f"rules file {path} is unreadable: {e}") from None
+    if len(data) > RULES_MAX_BYTES:
+        raise ValueError(f"rules file {path} is {len(data)} bytes, exceeding the {RULES_MAX_BYTES}-byte limit")
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError as e:
+        raise ValueError(f"rules file {path} is not valid UTF-8: {e}") from None
+
+
+def resolve_rules_path(raw):
+    """Expand and validate a rules file path at init time, returning its absolute path."""
+    if not raw or not raw.strip():
+        raise SystemExit("rules path must not be empty")
+    path = Path(raw).expanduser().resolve()
+    try:
+        _read_rules_text(path)
+    except ValueError as e:
+        raise SystemExit(str(e)) from None
+    return str(path)
+
+
+def read_rules(path):
+    """Read a rules file at `path`; raise RunBlocked if missing, unreadable, invalid UTF-8, or over 16 KiB."""
+    try:
+        return _read_rules_text(path)
+    except ValueError as e:
+        raise engine.RunBlocked(f"rules:{path}", str(e)) from None
+
+
 def cmd_init(a):
     w = engine.Watch(a.watch)
+    previous = w.load().config if (w.dir / "config.json").exists() else {}
+    prev_rules = {t["spec"]: t.get("rules") for t in previous.get("targets", [])}
     filters = per_target(a, "filter", "TEXT")
     tokens = per_target(a, "token", "ENV_VAR")
-    source = {"targets": [{"spec": t, "filter": filters.get(t), "token": tokens.get(t)} for t in a.target],
-              "own": a.own, "dormant_days": a.dormant_days}
+    rules_arg = per_target(a, "rules", "PATH")
+    rules = {}
+    for t in a.target:
+        if t in rules_arg:
+            val = rules_arg[t]
+            rules[t] = None if val.lower() == "none" else resolve_rules_path(val)
+        elif t in prev_rules:
+            rules[t] = prev_rules[t]
+    watch_rules = a.watch_rules
+    if watch_rules is None:
+        watch_rules = previous.get("rules")
+    elif watch_rules.lower() == "none":
+        watch_rules = None
+    else:
+        watch_rules = resolve_rules_path(watch_rules)
+    source = {
+        "targets": [
+            {"spec": t, "filter": filters.get(t), "token": tokens.get(t), "rules": rules.get(t)}
+            for t in a.target
+        ],
+        "own": a.own,
+        "dormant_days": a.dormant_days,
+    }
+    if watch_rules is not None:
+        source["rules"] = watch_rules
     notify_cmd = a.notify_cmd
-    if notify_cmd is None and (w.dir / "config.json").exists():  # re-init keeps the existing command
-        notify_cmd = w.load().config.get("notify_cmd")
-    elif notify_cmd is not None and notify_cmd.lower() == "none":  # `none` clears it, as in `notify`
+    if notify_cmd is None:  # re-init keeps the existing command
+        notify_cmd = previous.get("notify_cmd")
+    elif notify_cmd.lower() == "none":  # `none` clears it, as in `notify`
         notify_cmd = None
     if notify_cmd:
         source["notify_cmd"] = notify_cmd
@@ -639,6 +704,12 @@ def build_brief(w, r, rec, reason, siblings, now):
         since = (prev.get("unsettled_since") if prev.get("head") == r["head"] else None) or prev["started"]
         lines.append(f"- An earlier run started {since} for head `{prev['head'][:12]}` and never settled: before posting,")
         lines.append("  check what of yours landed on the PR after that time, and don't post it again.")
+    for label, rules_path in (("this watch", cfg.get("rules")), ("this target", r.get("rules"))):
+        if rules_path:
+            text = read_rules(rules_path).removesuffix("\n")
+            lines.append("")
+            lines.append(f"Rules for {label} (from {rules_path}); they override review-pr and this skill where they conflict:")
+            lines.append(text)
     if siblings:
         lines.append("")
         lines.append("Other open PRs in this watch, for related-PR checks (a starting point; verify before relying on it):")
@@ -647,8 +718,9 @@ def build_brief(w, r, rec, reason, siblings, now):
               f"  ~/.claude/bin/review-scan settle {w.name} {r['url']} --head <the head you reviewed> --since {engine.iso(now)} \\",
               "    --verdict approved|findings|outside-filter [--covered-by <approved earlier head>] \\",
               "    [--weighed <thread url>]... [--recheck <sibling PR url>]...",
-              "If it exits 6, the PR does not show that verdict yet: post it (for a refused --covered-by,",
-              "  a fresh formal approval naming the head), then settle again as the message says.",
+              "If it exits 6, the PR does not show that verdict yet: post the verdict review-pr and the rules above allow",
+              "  (for a refused --covered-by, a fresh approval naming the head — a formal approval, or only the APPROVED note",
+              "  where the rules forbid a formal one), then settle again as the message says.",
               "If it exits 3 or 4, stop without settling: the next tick picks the PR up again."]
     return "\n".join(lines) + "\n"
 
@@ -678,7 +750,8 @@ def settle(w, a, pr):
         return 6
     if a.verdict == "approved" and not covered(pr, own, a.head) and not pr.get("carry"):
         print(f"refused: the commits since {a.covered_by[:12]} are no base-sync and fail the answered-findings or line-cap check, "
-              f"so its approval does not cover {a.head[:12]}; post a fresh formal approval naming {a.head}, "
+              f"so its approval does not cover {a.head[:12]}; post a fresh approval naming {a.head} "
+              "(a formal approval, or only the APPROVED note where project rules forbid a formal one), "
               "then settle again without --covered-by")
         return 6
     if a.verdict == "findings" and not pr["threads"] & own:
@@ -831,7 +904,9 @@ class PRSource:
                 if engine.parse_time(r["updated"]) < cutoff and not r["named"]:
                     dormant += 1
                     continue
-                r["target"], r["filter"], r["token"] = t["spec"], t.get("filter"), t.get("token")
+                r["target"], r["filter"], r["token"], r["rules"] = (
+                    t["spec"], t.get("filter"), t.get("token"), t.get("rules")
+                )
                 listed[r["url"]] = r
                 kept += 1
             accounting.append(f"{t['spec']}: {len(rows)} listed, {kept} kept, {drafts} draft, {dormant} dormant, {rfcs} rfc")
@@ -875,6 +950,9 @@ class PRSource:
         return bool(settled) and settled.get("verdict") != "outside-filter"
 
     def preflight(self, w, row):
+        for rules_path in (w.config.get("rules"), row.get("rules")):
+            if rules_path:
+                read_rules(rules_path)
         variable = posting_variable(row)
         token = os.environ.get(variable)
         if not token:
@@ -919,9 +997,15 @@ class PRSource:
         updates[project_key] = {"url": url, "line": f"{project_name}: {denial}; posting as {login}"}
 
     def describe(self, w, detail):
+        if w.config.get("rules"):
+            yield f"  watch rules: {w.config['rules']}"
         for t in w.config["targets"]:
-            yield f"  {'target ' if detail else ''}{t['spec']}" + (f" (filter: {t['filter']})" if t.get("filter") else "") + (
-                f" (posts with ${t['token']})" if detail and t.get("token") else "")
+            yield (
+                f"  {'target ' if detail else ''}{t['spec']}"
+                + (f" (filter: {t['filter']})" if t.get("filter") else "")
+                + (f" (posts with ${t['token']})" if detail and t.get("token") else "")
+                + (f" (rules: {t['rules']})" if t.get("rules") else "")
+            )
         if detail:
             for entry in posting_fallbacks(w).values():
                 yield f"  {entry['line']}"
@@ -942,6 +1026,10 @@ def main(argv=None):
     i.add_argument("--filter", action="append", help="SPEC=TEXT: a judgment-call filter the run applies")
     i.add_argument("--token", action="append",
                    help="SPEC=ENV_VAR: the variable holding this target's posting token, when the default reviewer-bot one can't post there")
+    i.add_argument("--rules", action="append",
+                   help="SPEC=PATH: a rules file whose text is inlined into briefs for this target (`none` clears it; existing targets keep theirs)")
+    i.add_argument("--watch-rules",
+                   help="PATH: a rules file whose text is inlined into briefs for every target in this watch (`none` clears it; existing watches keep theirs)")
     i.add_argument("--reviewer-model", help="model selects Claude, Codex or agy automatically; agy models are agy:<id> (default: opus; existing watches keep their model)")
     i.add_argument("--rereview-model", help="optional same-runner model for re-reviews of PRs already settled by this watch (`none` clears it; existing watches keep theirs)")
     i.add_argument("--notify-cmd", help="shell command that receives each new problem's text on stdin, in addition to the desktop notification and stderr (`none` clears it; existing watches keep theirs)")
