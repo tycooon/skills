@@ -69,6 +69,12 @@ class Base(unittest.TestCase):
         rs.engine.now_utc = lambda: rs.parse_time("2026-10-23T12:00:00Z")
         self.notified = []
         rs.engine.notify = self.notified.append
+        self.real_claude_auth_status = rs.engine.claude_auth_status
+        auth = patch.object(rs.engine, "claude_auth_status", return_value={"loggedIn": True})
+        auth.start()
+        self.addCleanup(auth.stop)
+        rs.engine._logged_in = {}
+        rs.engine._claude_status = {}
         env = patch.dict(os.environ, {"PR_REVIEW_GH_TOKEN": "t", "PR_REVIEW_GITLAB_TOKEN": "t"})
         env.start()
         self.addCleanup(env.stop)
@@ -1035,13 +1041,14 @@ class Spawn(Base):
         real_run = rs.subprocess.run
         rs.subprocess.run = fake_run
         try:
-            for out, expected in (('{"loggedIn": false}', False), ('{"loggedIn": true}', True), ("garbage", True)):
-                rs.engine._logged_in, self.status_out = {}, out
-                self.assertEqual(rs.claude_logged_in(), expected)
-                rs.claude_logged_in()
+            with patch.object(rs.engine, "claude_auth_status", self.real_claude_auth_status):
+                for out, expected in (('{"loggedIn": false}', False), ('{"loggedIn": true}', True), ("garbage", True)):
+                    rs.engine._logged_in, rs.engine._claude_status, self.status_out = {}, {}, out
+                    self.assertEqual(rs.claude_logged_in(), expected)
+                    rs.claude_logged_in()
             self.assertEqual(len(calls), 3)
         finally:
-            rs.subprocess.run, rs.engine._logged_in = real_run, {}
+            rs.subprocess.run, rs.engine._logged_in, rs.engine._claude_status = real_run, {}, {}
 
 
 class LoginExpiry(Base):
@@ -1119,6 +1126,32 @@ class LoginExpiry(Base):
             self.assertNotIn("sign-in", out)
             self.assertEqual(len(self.notified), 2)
             self.assertNotIn("_login_expiry", self.prs())
+
+    def test_unreadable_status_keeps_dedup_state(self):
+        near = "2026-10-25T12:00:00Z"
+        with patch.object(rs.engine, "claude_auth_status", return_value=self.status(near)):
+            self.cli("tick", self.watch)
+        self.assertEqual(len(self.notified), 1)
+        saved = self.prs()["_login_expiry"]
+        for kind in ("status error", "login error"):
+            with self.subTest(unreadable=kind):
+                self.clear_auth_cache()
+                if kind == "status error":
+                    unreadable = patch.object(rs.engine, "claude_auth_status", side_effect=OSError("unavailable"))
+                else:
+                    unreadable = patch.object(rs.engine, "claude_logged_in", side_effect=OSError("unavailable"))
+                with unreadable:
+                    code, out = self.cli("tick", self.watch)
+                self.assertEqual(code, 0)
+                self.assertNotIn("sign-in", out)
+                self.assertEqual(len(self.notified), 1)
+                self.assertEqual(self.prs()["_login_expiry"], saved)
+                self.clear_auth_cache()
+                with patch.object(rs.engine, "claude_auth_status", return_value=self.status(near)):
+                    code, out = self.cli("tick", self.watch)
+                self.assertEqual(code, 0)
+                self.assertIn(near, out)
+                self.assertEqual(len(self.notified), 1)
 
     def test_logged_out_keeps_existing_problem_and_no_expiry_warning(self):
         with patch.object(rs.engine, "claude_auth_status",
@@ -2252,7 +2285,8 @@ class AccountFallback(Base):
         def auth(cmd, **kwargs):
             seen.append(kwargs['env'])
             return rs.subprocess.CompletedProcess(cmd, 0, stdout='{"loggedIn":true}', stderr='')
-        with patch.object(rs.subprocess, 'run', side_effect=auth), \
+        with patch.object(rs.engine, 'claude_auth_status', self.real_claude_auth_status), \
+             patch.object(rs.subprocess, 'run', side_effect=auth), \
              patch.dict(os.environ, {'CLAUDE_CONFIG_DIR': '/inherited', 'CLAUDE_CODE_OAUTH_TOKEN': 'original'}):
             _, out = self.cli('account', self.watch, 'default', str(token))
         self.assertNotIn('private-test-value', out)

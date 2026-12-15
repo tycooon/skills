@@ -1110,16 +1110,28 @@ def claude_login_expiry_warnings(w, now, dry_run=False):
     current = {}
     lines = []
     today = now.astimezone(dt.timezone.utc).strftime("%Y-%m-%d")
+
+    def keep_old(name):
+        if not dry_run and isinstance(old.get(name), dict):
+            current[name] = old[name]
+
     for account in claude_accounts(w.config):
         name = account_id(account)
         try:
             logged_in = claude_logged_in(account)
         except Exception:
+            keep_old(name)
             continue
         if not logged_in:
             continue
+        if not isinstance(_claude_status.get(name), dict):
+            keep_old(name)
+            continue
         expires = claude_login_expiry(account)
-        if expires is None or expires >= now + CLAUDE_LOGIN_EXPIRY_WINDOW:
+        if expires is None:
+            keep_old(name)
+            continue
+        if expires >= now + CLAUDE_LOGIN_EXPIRY_WINDOW:
             continue
         expires_iso = iso(expires)
         line = f"the Claude sign-in for account {name} ends at {expires_iso}; {account_login(account)} before then"
