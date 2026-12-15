@@ -51,6 +51,9 @@ A watch is not a long-running agent session. `~/.claude/bin/review-scan` (instal
 - a review run failed to start, such as `claude`, `codex` or `agy` missing from the login shell's PATH, or its CLI logged out (`claude auth login` or `codex login` restores it; Claude's CLI login is separate from the desktop app's; on a devbox an agy login is reseeded with the `devbox-agy-reseed` tag);
 - nothing is left to watch, because every named PR merged or closed.
 
+The tick also warns during the last 3 days of a Claude account's sign-in, without marking the watch as having a problem:
+- it repeats at most once a UTC day per account, names the expiry and login command, and does not block runs, so a watch does not stop overnight when the sign-in's fixed lifetime runs out.
+
 **Alerts on a server or a sleeping Mac.** A desktop notification or a `cron.log` line goes unseen there, so give the watch a notify command: `review-scan init ... --notify-cmd CMD` (`none` clears it; a re-run without the flag keeps it) or, on an existing watch, `review-scan notify <watch> CMD` (`review-scan notify <watch>` shows it, `none` clears it, `--test` sends "watch <name>: test notification" through it and exits non-zero if the command fails, or 2 if none is set; a paused watch can be changed too). The command runs in the watch's state directory, receives the alert text on stdin once per new problem, in addition to the desktop notification and stderr, and a failing or hanging command (120 s limit) is logged to `scan.log` without failing the tick. A generic Telegram sink:
 
 ```
