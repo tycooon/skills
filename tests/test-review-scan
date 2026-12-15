@@ -69,6 +69,12 @@ class Base(unittest.TestCase):
         rs.engine.now_utc = lambda: rs.parse_time("2026-10-23T12:00:00Z")
         self.notified = []
         rs.engine.notify = self.notified.append
+        self.real_claude_auth_status = rs.engine.claude_auth_status
+        auth = patch.object(rs.engine, "claude_auth_status", return_value={"loggedIn": True})
+        auth.start()
+        self.addCleanup(auth.stop)
+        rs.engine._logged_in = {}
+        rs.engine._claude_status = {}
         env = patch.dict(os.environ, {"PR_REVIEW_GH_TOKEN": "t", "PR_REVIEW_GITLAB_TOKEN": "t"})
         env.start()
         self.addCleanup(env.stop)
@@ -1035,13 +1041,207 @@ class Spawn(Base):
         real_run = rs.subprocess.run
         rs.subprocess.run = fake_run
         try:
-            for out, expected in (('{"loggedIn": false}', False), ('{"loggedIn": true}', True), ("garbage", True)):
-                rs.engine._logged_in, self.status_out = {}, out
-                self.assertEqual(rs.claude_logged_in(), expected)
-                rs.claude_logged_in()
+            with patch.object(rs.engine, "claude_auth_status", self.real_claude_auth_status):
+                for out, expected in (('{"loggedIn": false}', False), ('{"loggedIn": true}', True), ("garbage", True)):
+                    rs.engine._logged_in, rs.engine._claude_status, self.status_out = {}, {}, out
+                    self.assertEqual(rs.claude_logged_in(), expected)
+                    rs.claude_logged_in()
             self.assertEqual(len(calls), 3)
         finally:
-            rs.subprocess.run, rs.engine._logged_in = real_run, {}
+            rs.subprocess.run, rs.engine._logged_in, rs.engine._claude_status = real_run, {}, {}
+
+
+class LoginExpiry(Base):
+    def setUp(self):
+        super().setUp()
+        self.saved_logged_in = rs.engine._logged_in
+        self.saved_claude_status = rs.engine._claude_status
+        self.clear_auth_cache()
+
+        def restore():
+            rs.engine._logged_in = self.saved_logged_in
+            rs.engine._claude_status = self.saved_claude_status
+
+        self.addCleanup(restore)
+
+    def clear_auth_cache(self):
+        rs.engine._logged_in = {}
+        rs.engine._claude_status = {}
+
+    @staticmethod
+    def status(expires, logged_in=True):
+        return {"loggedIn": logged_in, "authMethod": "claude.ai", "loginExpiresAt": expires}
+
+    def test_far_expiry_prints_no_warning(self):
+        with patch.object(rs.engine, "claude_auth_status", return_value=self.status("2026-11-02T12:00:00Z")):
+            code, out = self.cli("tick", self.watch)
+        self.assertEqual(code, 0)
+        self.assertEqual(len(self.spawned), 2)
+        self.assertNotIn("sign-in", out)
+        self.assertEqual(self.notified, [])
+        self.assertNotIn("_login_expiry", self.prs())
+
+    def test_near_expiry_warns_once_per_utc_day_and_runs_continue(self):
+        line = ("the Claude sign-in for account default ends at 2026-10-25T12:00:00Z; "
+                "run `claude auth login` before then")
+        with patch.object(rs.engine, "claude_auth_status", return_value=self.status("2026-10-25T12:00:00Z")):
+            code, out = self.cli("tick", self.watch)
+            self.assertEqual((code, len(self.spawned)), (0, 2))
+            self.assertIn(line, out)
+            self.assertEqual(len(self.notified), 1)
+            self.assertEqual(self.notified[0], f"watch {self.watch}: {line}")
+            self.assertEqual(self.prs()["_login_expiry"],
+                             {"default": {"expires": "2026-10-25T12:00:00Z", "notified": "2026-10-23"}})
+
+            code, out = self.cli("tick", self.watch)
+            self.assertEqual(code, 0)
+            self.assertIn(line, out)
+            self.assertEqual(len(self.notified), 1)
+
+            rs.engine.now_utc = lambda: rs.parse_time("2026-10-24T00:01:00Z")
+            code, out = self.cli("tick", self.watch)
+            self.assertEqual(code, 0)
+            self.assertIn(line, out)
+            self.assertEqual(len(self.notified), 2)
+            self.assertEqual(self.prs()["_login_expiry"]["default"]["notified"], "2026-10-24")
+
+    def test_changed_expiry_notifies_again_and_leaving_window_clears_state(self):
+        value = ["2026-10-25T12:00:00Z"]
+        with patch.object(rs.engine, "claude_auth_status",
+                          side_effect=lambda account=None: self.status(value[0])):
+            self.cli("tick", self.watch)
+            self.assertEqual(len(self.notified), 1)
+
+            value[0] = "2026-10-25T18:00:00Z"
+            self.clear_auth_cache()
+            self.cli("tick", self.watch)
+            self.assertEqual(len(self.notified), 2)
+            self.assertEqual(self.prs()["_login_expiry"],
+                             {"default": {"expires": "2026-10-25T18:00:00Z", "notified": "2026-10-23"}})
+
+            value[0] = "2026-11-10T12:00:00Z"
+            self.clear_auth_cache()
+            code, out = self.cli("tick", self.watch)
+            self.assertEqual(code, 0)
+            self.assertNotIn("sign-in", out)
+            self.assertEqual(len(self.notified), 2)
+            self.assertNotIn("_login_expiry", self.prs())
+
+    def test_unreadable_status_keeps_dedup_state(self):
+        near = "2026-10-25T12:00:00Z"
+        with patch.object(rs.engine, "claude_auth_status", return_value=self.status(near)):
+            self.cli("tick", self.watch)
+        self.assertEqual(len(self.notified), 1)
+        saved = self.prs()["_login_expiry"]
+        for kind in ("status error", "login error"):
+            with self.subTest(unreadable=kind):
+                self.clear_auth_cache()
+                if kind == "status error":
+                    unreadable = patch.object(rs.engine, "claude_auth_status", side_effect=OSError("unavailable"))
+                else:
+                    unreadable = patch.object(rs.engine, "claude_logged_in", side_effect=OSError("unavailable"))
+                with unreadable:
+                    code, out = self.cli("tick", self.watch)
+                self.assertEqual(code, 0)
+                self.assertNotIn("sign-in", out)
+                self.assertEqual(len(self.notified), 1)
+                self.assertEqual(self.prs()["_login_expiry"], saved)
+                self.clear_auth_cache()
+                with patch.object(rs.engine, "claude_auth_status", return_value=self.status(near)):
+                    code, out = self.cli("tick", self.watch)
+                self.assertEqual(code, 0)
+                self.assertIn(near, out)
+                self.assertEqual(len(self.notified), 1)
+
+    def test_logged_out_keeps_existing_problem_and_no_expiry_warning(self):
+        with patch.object(rs.engine, "claude_auth_status",
+                          return_value={"loggedIn": False, "loginExpiresAt": "2026-10-25T12:00:00Z"}), \
+             patch.object(rs.shutil, "which", return_value="/bin/claude"):
+            code, out = self.cli("tick", self.watch, spawn=rs.spawn_run)
+        self.assertEqual(code, 5)
+        self.assertEqual(out.count("FAILED to start (the claude CLI is logged out (account default); "
+                                   "run `claude auth login`)"), 2)
+        self.assertNotIn("sign-in", out)
+        self.assertNotIn("_login_expiry", self.prs())
+        self.assertIn("logged out", self.prs()["_alert"]["problem"])
+        self.assertEqual(len(self.notified), 1)
+
+    def test_unknown_expiry_never_warns_or_blocks_runs(self):
+        statuses = [
+            {"loggedIn": True, "authMethod": "oauth_token", "loginExpiresAt": None},
+            {"loggedIn": True, "loginExpiresAt": "garbage"},
+            {"loggedIn": True},
+        ]
+        for status in statuses:
+            with self.subTest(status=status), patch.object(rs.engine, "claude_auth_status", return_value=status):
+                self.spawned.clear()
+                self.notified.clear()
+                self.clear_auth_cache()
+                code, out = self.cli("tick", self.watch)
+                self.assertEqual((code, len(self.spawned)), (0, 2))
+                self.assertNotIn("sign-in", out)
+                self.assertEqual(self.notified, [])
+                self.assertNotIn("_login_expiry", self.prs())
+
+        for error in (OSError("unavailable"), ValueError("bad json")):
+            with self.subTest(error=error), patch.object(rs.engine, "claude_auth_status", side_effect=error):
+                self.spawned.clear()
+                self.notified.clear()
+                self.clear_auth_cache()
+                code, out = self.cli("tick", self.watch)
+                self.assertEqual((code, len(self.spawned)), (0, 2))
+                self.assertNotIn("sign-in", out)
+                self.assertEqual(self.notified, [])
+
+    def test_fallback_account_near_expiry_is_warned(self):
+        w = rs.Watch(self.watch).load()
+        backup = str(w.dir / "backup")
+        w.config["claude_accounts"] = [{"kind": "default"}, {"kind": "config_dir", "path": backup}]
+        rs.engine.write_json(w.dir / "config.json", w.config)
+        calls = []
+
+        def auth_status(account=None):
+            calls.append(account)
+            if account and account.get("kind") == "config_dir":
+                return self.status("2026-10-25T12:00:00Z")
+            return self.status("2026-11-02T12:00:00Z")
+
+        with patch.object(rs.engine, "claude_auth_status", side_effect=auth_status):
+            code, out = self.cli("tick", self.watch)
+        self.assertEqual(code, 0)
+        self.assertIn(f"the Claude sign-in for account {backup} ends at 2026-10-25T12:00:00Z; "
+                      f"run `CLAUDE_CONFIG_DIR={backup} claude auth login` before then", out)
+        self.assertNotIn("account default ends at", out)
+        self.assertEqual(len(self.notified), 1)
+        self.assertIn(backup, self.notified[0])
+        self.assertEqual(set(self.prs()["_login_expiry"]), {backup})
+        self.assertEqual(len(calls), 2)
+
+    def test_dry_run_prints_warning_without_notifying_or_saving_state(self):
+        with patch.object(rs.engine, "claude_auth_status", return_value=self.status("2026-10-25T12:00:00Z")):
+            code, out = self.cli("tick", self.watch, "--dry-run")
+        self.assertEqual(code, 0)
+        self.assertIn("sign-in for account default ends at 2026-10-25T12:00:00Z", out)
+        self.assertEqual(self.notified, [])
+        self.assertNotIn("_login_expiry", rs.Watch(self.watch).load().prs)
+
+    def test_account_status_shows_sign_in_end_and_window_hint(self):
+        with patch.object(rs.engine, "claude_auth_status", return_value=self.status("2026-11-02T12:00:00Z")):
+            code, out = self.cli("account", self.watch)
+        self.assertEqual(code, 0)
+        self.assertIn("    sign-in ends 2026-11-02T12:00:00Z\n", out)
+        self.assertNotIn("under 3 days", out)
+
+        with patch.object(rs.engine, "claude_auth_status", return_value=self.status("2026-10-25T12:00:00Z")):
+            code, out = self.cli("account", self.watch)
+        self.assertEqual(code, 0)
+        self.assertIn("    sign-in ends 2026-10-25T12:00:00Z (under 3 days: run `claude auth login`)\n", out)
+
+        with patch.object(rs.engine, "claude_auth_status",
+                          return_value={"loggedIn": True, "authMethod": "oauth_token", "loginExpiresAt": None}):
+            code, out = self.cli("account", self.watch)
+        self.assertEqual(code, 0)
+        self.assertNotIn("sign-in ends", out)
 
 
 class Nudge(Base):
@@ -2085,7 +2285,8 @@ class AccountFallback(Base):
         def auth(cmd, **kwargs):
             seen.append(kwargs['env'])
             return rs.subprocess.CompletedProcess(cmd, 0, stdout='{"loggedIn":true}', stderr='')
-        with patch.object(rs.subprocess, 'run', side_effect=auth), \
+        with patch.object(rs.engine, 'claude_auth_status', self.real_claude_auth_status), \
+             patch.object(rs.subprocess, 'run', side_effect=auth), \
              patch.dict(os.environ, {'CLAUDE_CONFIG_DIR': '/inherited', 'CLAUDE_CODE_OAUTH_TOKEN': 'original'}):
             _, out = self.cli('account', self.watch, 'default', str(token))
         self.assertNotIn('private-test-value', out)

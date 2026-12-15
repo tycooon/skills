@@ -61,6 +61,9 @@ class WatchCase(unittest.TestCase):
         self.started = []
         self.clock = self.aw.parse_time('2026-10-31T10:00:00Z')
         self.enter(patch.object(self.aw, 'now_utc', side_effect=lambda: self.clock))
+        self.enter(patch.object(self.aw, 'claude_auth_status', return_value={'loggedIn': True}))
+        self.aw._logged_in.clear()
+        self.aw._claude_status.clear()
         self.alive = set()
         self.enter(patch.object(self.aw, 'our_pid', side_effect=self.live_pid))
         self.enter(patch.object(self.aw.sys, "platform", "linux"))
