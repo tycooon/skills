@@ -964,6 +964,61 @@ class Loop(unittest.TestCase):
         self.assertEqual(waits, [])
         self.assertIn("--merge", err.getvalue())
 
+    def test_merge_guard_without_merge_is_a_usage_error(self):
+        err = io.StringIO()
+        code, out, waits = self.run_main([], args=["--merge-guard", "true"], stderr=err)
+        self.assertEqual(code, 2)
+        self.assertEqual(out, "")
+        self.assertEqual(waits, [])
+        self.assertIn("--merge", err.getvalue())
+
+    def test_merge_guard_blank_command_is_a_usage_error(self):
+        for blank in ("", "   "):
+            with self.subTest(blank=blank):
+                err = io.StringIO()
+                code, out, waits = self.run_main([], args=["--merge", "--merge-guard", blank], stderr=err)
+                self.assertEqual(code, 2)
+                self.assertEqual(out, "")
+                self.assertEqual(waits, [])
+                self.assertIn("non-empty", err.getvalue())
+
+    def test_merge_guard_allows_merge_and_exports_pr_env(self):
+        pr = ready_pr(
+            title="Fix queue",
+            labels={"nodes": [{"name": "bug"}, {"name": "unblock-deploy"}]},
+        )
+        fake = MergeFake()
+        guard_cmd = (
+            'python3 -c "import os, sys; '
+            'assert os.environ[\'PR_URL\'] == sys.argv[1]; '
+            'assert os.environ[\'PR_HEAD\'] == sys.argv[2]; '
+            'assert os.environ[\'PR_BASE\'] == \'master\'; '
+            'assert os.environ[\'PR_TITLE\'] == \'Fix queue\'; '
+            'assert os.environ[\'PR_LABELS\'] == \'bug,unblock-deploy\'" '
+            f'"{URL}" "{HEAD}"'
+        )
+        code, out, waits = self.run_main(
+            [pr, pr, merged_pr()],
+            args=["--merge", "--merge-guard", guard_cmd],
+            gh=fake,
+        )
+        self.assertEqual(code, 10, out)
+        self.assertEqual(fake.merge_calls, [["pr", "merge", URL, "--squash", "--match-head-commit", HEAD]])
+        self.assertEqual(waits, [])
+
+    def test_merge_guard_nonzero_refuses_merge(self):
+        pr = ready_pr(labels={"nodes": [{"name": "enhancement"}]})
+        fake = MergeFake()
+        guard_cmd = 'python3 -c "import sys; print(\'deploys held on red gate\', file=sys.stderr); sys.exit(1)"'
+        code, out, _ = self.run_main(
+            [pr, pr],
+            args=["--merge", "--merge-guard", guard_cmd],
+            gh=fake,
+        )
+        self.assertEqual(code, 17, out)
+        self.assertIn("merge guard refused merge: deploys held on red gate", out)
+        self.assertEqual(fake.merge_calls, [])
+
     def test_refused_inside_headless_delegated_run(self):
         for extra in ([], ["--merge"]):
             with self.subTest(extra=extra):
