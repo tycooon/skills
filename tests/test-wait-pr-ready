@@ -972,6 +972,16 @@ class Loop(unittest.TestCase):
         self.assertEqual(waits, [])
         self.assertIn("--merge", err.getvalue())
 
+    def test_merge_guard_blank_command_is_a_usage_error(self):
+        for blank in ("", "   "):
+            with self.subTest(blank=blank):
+                err = io.StringIO()
+                code, out, waits = self.run_main([], args=["--merge", "--merge-guard", blank], stderr=err)
+                self.assertEqual(code, 2)
+                self.assertEqual(out, "")
+                self.assertEqual(waits, [])
+                self.assertIn("non-empty", err.getvalue())
+
     def test_merge_guard_allows_merge_and_exports_pr_env(self):
         pr = ready_pr(
             title="Fix queue",

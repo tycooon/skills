@@ -2153,6 +2153,9 @@ def main(argv=None, now=time.time, sleep=time.sleep, env=None):
     if args.merge_guard is not None and not args.merge:
         print("error: --merge-guard requires --merge", file=sys.stderr)
         return 2
+    if args.merge_guard is not None and not args.merge_guard.strip():
+        print("error: --merge-guard must be a non-empty command", file=sys.stderr)
+        return 2
 
     host = forge(args.url, human_reviewers)
     if not host:
@@ -2335,7 +2338,7 @@ def main(argv=None, now=time.time, sleep=time.sleep, env=None):
             except (OSError, subprocess.SubprocessError) as e:
                 return refused(f"merge guard failed: {e}")
             if guard.returncode != 0:
-                detail = (guard.stderr or guard.stdout or f"exit {guard.returncode}").strip()
+                detail = (guard.stderr or "").strip() or (guard.stdout or "").strip() or f"exit {guard.returncode}"
                 return refused(f"merge guard refused merge: {detail}")
         try:
             merged = host["merge"](head, args.merge_method)
