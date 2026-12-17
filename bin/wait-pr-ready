@@ -1588,6 +1588,7 @@ def gl_mr_to_pr(mr, discussions, commit, human_reviewers=()):
         "headRefOid": mr["sha"], "baseRefName": mr["target_branch"], "updatedAt": mr["updated_at"],
         "mergeable": mergeable, "mergeStateStatus": status, "timelineItems": {"nodes": []},
         "mergeCommit": {"oid": mr.get("merge_commit_sha") or mr.get("squash_commit_sha")},
+        "_forge": "gitlab",
         "labels": {"nodes": [{"name": label} for label in (mr.get("labels") or []) if isinstance(label, str)]},
         "reviewThreads": {"totalCount": len(threads), "nodes": threads},
         "reviews": {"totalCount": len(reviews), "nodes": reviews},
@@ -1817,16 +1818,6 @@ def has_checks(pr):
 LABEL_REQUIRED_CHECKS = (
     ("replay-gate", "pr-replay-gate"),
 )
-REQUIRED_CHECK_FAIL_CONCLUSIONS = frozenset({
-    "FAILURE",
-    "CANCELLED",
-    "TIMED_OUT",
-    "ACTION_REQUIRED",
-    "STARTUP_FAILURE",
-    "STALE",
-})
-
-
 def pr_labels(pr):
     raw_labels = pr.get("labels")
     label_nodes = raw_labels.get("nodes") if isinstance(raw_labels, dict) else raw_labels
@@ -1846,11 +1837,12 @@ def required_checks_for_pr(pr, extra_required=()):
         if name and name not in seen:
             seen.add(name)
             names.append(name)
-    lower_labels = {label.lower() for label in pr_labels(pr)}
-    for label, check_name in LABEL_REQUIRED_CHECKS:
-        if label in lower_labels and check_name not in seen:
-            seen.add(check_name)
-            names.append(check_name)
+    if pr.get("_forge") != "gitlab":
+        lower_labels = {label.lower() for label in pr_labels(pr)}
+        for label, check_name in LABEL_REQUIRED_CHECKS:
+            if label in lower_labels and check_name not in seen:
+                seen.add(check_name)
+                names.append(check_name)
     return names
 
 
@@ -1858,9 +1850,11 @@ def required_checks_status(pr, required_checks=()):
     """Check required check names on the watched head.
 
     Returns (waiting_items, failed_items). A required check must be present and
-    COMPLETED/SUCCESS (or StatusContext SUCCESS); MISSING, SKIPPED, NEUTRAL,
-    QUEUED, IN_PROGRESS, PENDING, and EXPECTED keep waiting; FAILURE, CANCELLED,
-    TIMED_OUT, etc. are terminal failures.
+    COMPLETED/SUCCESS (or StatusContext SUCCESS). An active replacement run
+    (status != COMPLETED or state in PENDING/EXPECTED) keeps waiting even if an
+    earlier check-run on the same head failed or was cancelled. CANCELLED and
+    STALE are not immediate failures (cancelled runs still go through
+    abandoned_cancels / CANCEL_SETTLE).
     """
     required = required_checks_for_pr(pr, required_checks)
     if not required:
@@ -1884,24 +1878,33 @@ def required_checks_status(pr, required_checks=()):
             for c in matches
         ):
             continue
+        active_label = None
         term_fail = None
-        pending_label = None
+        other_label = None
         for c in matches:
             if c["__typename"] == "CheckRun":
-                if c["status"] == "COMPLETED" and c.get("conclusion") in REQUIRED_CHECK_FAIL_CONCLUSIONS:
+                if c["status"] != "COMPLETED":
+                    if active_label is None:
+                        active_label = f"{req}={c['status']}"
+                elif (c.get("conclusion") or "") in FAILED_CONCLUSIONS:
                     term_fail = f"{req}={c['conclusion']}"
-                elif pending_label is None:
-                    pending_label = f"{req}={c.get('conclusion') or c['status']}"
+                elif other_label is None:
+                    other_label = f"{req}={c.get('conclusion') or c['status']}"
             else:
-                if c.get("state") in ("FAILURE", "ERROR"):
+                if c.get("state") in ("PENDING", "EXPECTED"):
+                    if active_label is None:
+                        active_label = f"{req}={c['state']}"
+                elif (c.get("state") or "") in FAILED_CONCLUSIONS:
                     term_fail = f"{req}={c['state']}"
-                elif pending_label is None:
-                    pending_label = f"{req}={c.get('state') or 'PENDING'}"
-        if term_fail is not None:
+                elif other_label is None:
+                    other_label = f"{req}={c.get('state') or 'PENDING'}"
+        if active_label is not None:
+            waiting.append(active_label)
+        elif term_fail is not None:
             failed.append(term_fail)
             waiting.append(term_fail)
-        elif pending_label is not None:
-            waiting.append(pending_label)
+        elif other_label is not None:
+            waiting.append(other_label)
     return waiting, failed
 
 
@@ -2276,6 +2279,9 @@ def main(argv=None, now=time.time, sleep=time.sleep, env=None):
     if not host:
         print(f"unsupported: {args.url} is neither a GitHub PR nor a GitLab MR URL", file=sys.stderr)
         return 2
+    if required_checks and parse_gitlab_url(args.url):
+        print("error: --require-check is only supported for GitHub PRs", file=sys.stderr)
+        return 2
     state = {"expected": args.head, "head_seen": args.head is None, "reviews": None,
              "seen_at": {}, "workflows": None, "recent_checks": {}, "triggers": {}, "wf_files": {}, "ci_missing": None}
     same_authored_lines = base_sync_test(host)
@@ -2548,11 +2554,13 @@ def main(argv=None, now=time.time, sleep=time.sleep, env=None):
             return (14, f"review activity: a review, comment or thread landed on {args.url} at {head}, not ready: " + "; ".join(reasons)), mark
         # A failure clears by no one's hand, and nothing reports it where Auto-fix is off.
         abandoned = []
-        if not gates["no_ci"] and cancel_candidates(pr, now()):
+        req_names = required_checks_for_pr(pr, required_checks)
+        if (not gates["no_ci"] or req_names) and cancel_candidates(pr, now()):
             running, runs_failed, _ = runs()
             abandoned = abandoned_cancels(pr, runs_failed, running, now())
         _, req_failures = required_checks_status(pr, required_checks)
-        failures = (hard_failures(pr, runs_failed, abandoned) if (not gates["no_ci"] or (args.merge and runs_failed)) else []) + req_failures
+        req_abandoned = [a for a in abandoned if a.split("=", 1)[0] in req_names] if gates["no_ci"] else []
+        failures = (hard_failures(pr, runs_failed, abandoned) if (not gates["no_ci"] or (args.merge and runs_failed)) else []) + req_failures + req_abandoned
         reasons += abandoned
         if failures and mark > args.after:
             return (16, f"ci failed: {args.url} at {head}: " + "; ".join(reasons) + f"; activity {iso(mark)}"), mark

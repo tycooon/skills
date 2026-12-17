@@ -3197,7 +3197,7 @@ class RequireCheckTests(unittest.TestCase):
         self.assertTrue(ready, reasons)
 
     def test_replay_gate_label_terminal_failure_exits_16(self):
-        for conclusion in ("FAILURE", "CANCELLED", "TIMED_OUT"):
+        for conclusion in ("FAILURE", "TIMED_OUT"):
             with self.subTest(conclusion=conclusion):
                 pr = self._pr_with_checks(
                     [check("ci"), check("pr-replay-gate", conclusion=conclusion)],
@@ -3234,6 +3234,52 @@ class RequireCheckTests(unittest.TestCase):
         code, out, slept = self.run_main([failed], args=("--reviewer", "review-bot", "--no-ci"))
         self.assertEqual(code, 16, out)
         self.assertIn("pr-replay-gate=FAILURE", out)
+
+    def test_active_rerun_overrides_stale_required_check_failure(self):
+        rerunning = self._pr_with_checks(
+            [
+                check("ci"),
+                check("pr-replay-gate", conclusion="FAILURE"),
+                check("pr-replay-gate", status="IN_PROGRESS", conclusion=None),
+            ],
+            labels=("replay-gate",),
+        )
+        passed = self._pr_with_checks(
+            [
+                check("ci"),
+                check("pr-replay-gate", conclusion="FAILURE"),
+                check("pr-replay-gate", conclusion="SUCCESS"),
+            ],
+            labels=("replay-gate",),
+        )
+        waiting, failed = w.required_checks_status(rerunning)
+        self.assertEqual(waiting, ["pr-replay-gate=IN_PROGRESS"])
+        self.assertEqual(failed, [])
+        waiting_ok, failed_ok = w.required_checks_status(passed)
+        self.assertEqual(waiting_ok, [])
+        self.assertEqual(failed_ok, [])
+
+    def test_cancelled_required_check_waits_for_cancel_settle(self):
+        cancelled = self._pr_with_checks(
+            [check("ci"), check("pr-replay-gate", conclusion="CANCELLED", completed="2026-10-15T09:59:30Z")],
+            labels=("replay-gate",),
+        )
+        waiting, failed = w.required_checks_status(cancelled)
+        self.assertEqual(waiting, ["pr-replay-gate=CANCELLED"])
+        self.assertEqual(failed, [])
+
+    def test_gitlab_rejects_require_check_and_ignores_label_rules(self):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            code = w.main([GL_URL, "--require-check", "ci"], env={})
+        self.assertEqual(code, 2)
+        self.assertIn("GitHub", err.getvalue())
+
+        gl_pr = self._pr_with_checks([check("pipeline 9")], labels=("replay-gate",))
+        gl_pr["_forge"] = "gitlab"
+        self.assertEqual(w.required_checks_for_pr(gl_pr), [])
+        ready, reasons = w.evaluate(gl_pr, no_ci=False, reviewers={"review-bot"}, same_authored_lines=lambda *_: False)
+        self.assertTrue(ready, reasons)
 
 if __name__ == "__main__":
     unittest.main(verbosity=1)
