@@ -3203,22 +3203,22 @@ class RequireCheckTests(unittest.TestCase):
                     [check("ci"), check("pr-replay-gate", conclusion=conclusion)],
                     labels=("replay-gate",),
                 )
-                code, out, err = self.run_main([pr], args=("--reviewer", "review-bot"))
-                self.assertEqual(code, 16, out + err)
+                code, out, slept = self.run_main([pr], args=("--reviewer", "review-bot"))
+                self.assertEqual(code, 16, out)
                 self.assertIn(f"pr-replay-gate={conclusion}", out)
 
     def test_require_check_flag_waits_then_passes_and_rejects_empty(self):
-        code, _, err = self.run_main([], args=("--require-check", "  "))
+        code, out, _ = self.run_main([], args=("--require-check", "  "))
         self.assertEqual(code, 2)
-        self.assertIn("--require-check", err)
+        self.assertIn("--require-check", out)
 
         missing = self._pr_with_checks([check("ci")])
         passed = self._pr_with_checks([check("ci"), check("integration-suite", conclusion="SUCCESS")])
-        code, out, err = self.run_main(
+        code, out, slept = self.run_main(
             [missing, passed],
             args=("--reviewer", "review-bot", "--require-check", "integration-suite"),
         )
-        self.assertEqual(code, 0, out + err)
+        self.assertEqual(code, 0, out)
         self.assertIn("integration-suite=MISSING", out)
         self.assertIn("ready:", out)
 
@@ -3229,8 +3229,8 @@ class RequireCheckTests(unittest.TestCase):
         self.assertTrue(any("pr-replay-gate=MISSING" in r for r in reasons), reasons)
 
         failed = self._pr_with_checks([check("pr-replay-gate", conclusion="FAILURE")], labels=("replay-gate",))
-        code, out, err = self.run_main([failed], args=("--reviewer", "review-bot", "--no-ci"))
-        self.assertEqual(code, 16, out + err)
+        code, out, slept = self.run_main([failed], args=("--reviewer", "review-bot", "--no-ci"))
+        self.assertEqual(code, 16, out)
         self.assertIn("pr-replay-gate=FAILURE", out)
 
 if __name__ == "__main__":
