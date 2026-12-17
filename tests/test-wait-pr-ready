@@ -3221,7 +3221,7 @@ class RequireCheckTests(unittest.TestCase):
             args=("--reviewer", "review-bot", "--require-check", "integration-suite"),
         )
         self.assertEqual(code, 0, out)
-        self.assertIn("integration-suite=MISSING", out)
+        self.assertEqual(len(slept), 1)
         self.assertIn("ready:", out)
 
     def test_required_check_not_waived_by_no_ci(self):
