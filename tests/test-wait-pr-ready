@@ -3162,5 +3162,124 @@ class WorkflowTriggerProof(unittest.TestCase):
         self.assertEqual(len(mf.merge_calls), 1)
 
 
+
+
+class RequireCheckTests(unittest.TestCase):
+    run_main = Loop.run_main
+    @staticmethod
+    def _pr_with_checks(contexts, labels=()):
+        pr = ready_pr(labels={"nodes": [{"name": name} for name in labels]})
+        pr["commits"]["nodes"][0]["commit"]["statusCheckRollup"] = {"contexts": {"nodes": list(contexts)}}
+        return pr
+
+    def test_replay_gate_label_waits_when_required_check_missing_or_skipped(self):
+        for contexts, expected in (
+            ([check("ci")], "pr-replay-gate=MISSING"),
+            ([check("ci"), check("pr-replay-gate", conclusion="SKIPPED")], "pr-replay-gate=SKIPPED"),
+            ([check("ci"), check("pr-replay-gate", conclusion="NEUTRAL")], "pr-replay-gate=NEUTRAL"),
+            ([check("ci"), check("pr-replay-gate", status="IN_PROGRESS", conclusion=None)], "pr-replay-gate=IN_PROGRESS"),
+        ):
+            with self.subTest(expected=expected):
+                pr = self._pr_with_checks(contexts, labels=("Replay-Gate",))
+                ready, reasons = w.evaluate(pr, no_ci=False, reviewers={"review-bot"}, same_authored_lines=lambda *_: False)
+                self.assertFalse(ready)
+                self.assertTrue(any(expected in r for r in reasons), reasons)
+                self.assertTrue(w.checks_still_running(pr))
+
+    def test_replay_gate_label_passes_when_required_check_succeeds(self):
+        pr = self._pr_with_checks([check("ci"), check("pr-replay-gate", conclusion="SUCCESS")], labels=("replay-gate",))
+        ready, reasons = w.evaluate(pr, no_ci=False, reviewers={"review-bot"}, same_authored_lines=lambda *_: False)
+        self.assertTrue(ready, reasons)
+
+    def test_unlabeled_pr_does_not_require_replay_gate(self):
+        pr = self._pr_with_checks([check("ci")], labels=("enhancement",))
+        ready, reasons = w.evaluate(pr, no_ci=False, reviewers={"review-bot"}, same_authored_lines=lambda *_: False)
+        self.assertTrue(ready, reasons)
+
+    def test_replay_gate_label_terminal_failure_exits_16(self):
+        for conclusion in ("FAILURE", "TIMED_OUT"):
+            with self.subTest(conclusion=conclusion):
+                pr = self._pr_with_checks(
+                    [check("ci"), check("pr-replay-gate", conclusion=conclusion)],
+                    labels=("replay-gate",),
+                )
+                code, out, slept = self.run_main([pr], args=("--reviewer", "review-bot"))
+                self.assertEqual(code, 16, out)
+                self.assertIn(f"pr-replay-gate={conclusion}", out)
+
+    def test_require_check_flag_waits_then_passes_and_rejects_empty(self):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            code = w.main([URL, "--require-check", "  "], env={})
+        self.assertEqual(code, 2)
+        self.assertIn("--require-check", err.getvalue())
+
+        missing = self._pr_with_checks([check("ci")])
+        passed = self._pr_with_checks([check("ci"), check("integration-suite", conclusion="SUCCESS")])
+        code, out, slept = self.run_main(
+            [missing, passed],
+            args=("--reviewer", "review-bot", "--require-check", "integration-suite"),
+        )
+        self.assertEqual(code, 0, out)
+        self.assertEqual(len(slept), 1)
+        self.assertIn("ready:", out)
+
+    def test_required_check_not_waived_by_no_ci(self):
+        missing = self._pr_with_checks([], labels=("replay-gate",))
+        ready, reasons = w.evaluate(missing, no_ci=True, reviewers={"review-bot"}, same_authored_lines=lambda *_: False)
+        self.assertFalse(ready)
+        self.assertTrue(any("pr-replay-gate=MISSING" in r for r in reasons), reasons)
+
+        failed = self._pr_with_checks([check("pr-replay-gate", conclusion="FAILURE")], labels=("replay-gate",))
+        code, out, slept = self.run_main([failed], args=("--reviewer", "review-bot", "--no-ci"))
+        self.assertEqual(code, 16, out)
+        self.assertIn("pr-replay-gate=FAILURE", out)
+
+    def test_active_rerun_overrides_stale_required_check_failure(self):
+        rerunning = self._pr_with_checks(
+            [
+                check("ci"),
+                check("pr-replay-gate", conclusion="FAILURE"),
+                check("pr-replay-gate", status="IN_PROGRESS", conclusion=None),
+            ],
+            labels=("replay-gate",),
+        )
+        passed = self._pr_with_checks(
+            [
+                check("ci"),
+                check("pr-replay-gate", conclusion="FAILURE"),
+                check("pr-replay-gate", conclusion="SUCCESS"),
+            ],
+            labels=("replay-gate",),
+        )
+        waiting, failed = w.required_checks_status(rerunning)
+        self.assertEqual(waiting, ["pr-replay-gate=IN_PROGRESS"])
+        self.assertEqual(failed, [])
+        waiting_ok, failed_ok = w.required_checks_status(passed)
+        self.assertEqual(waiting_ok, [])
+        self.assertEqual(failed_ok, [])
+
+    def test_cancelled_required_check_waits_for_cancel_settle(self):
+        cancelled = self._pr_with_checks(
+            [check("ci"), check("pr-replay-gate", conclusion="CANCELLED", completed="2026-10-15T09:59:30Z")],
+            labels=("replay-gate",),
+        )
+        waiting, failed = w.required_checks_status(cancelled)
+        self.assertEqual(waiting, ["pr-replay-gate=CANCELLED"])
+        self.assertEqual(failed, [])
+
+    def test_gitlab_rejects_require_check_and_ignores_label_rules(self):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            code = w.main([GL_URL, "--require-check", "ci"], env={})
+        self.assertEqual(code, 2)
+        self.assertIn("GitHub", err.getvalue())
+
+        gl_pr = self._pr_with_checks([check("pipeline 9")], labels=("replay-gate",))
+        gl_pr["_forge"] = "gitlab"
+        self.assertEqual(w.required_checks_for_pr(gl_pr), [])
+        ready, reasons = w.evaluate(gl_pr, no_ci=False, reviewers={"review-bot"}, same_authored_lines=lambda *_: False)
+        self.assertTrue(ready, reasons)
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)
