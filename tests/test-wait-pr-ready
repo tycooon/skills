@@ -3208,9 +3208,11 @@ class RequireCheckTests(unittest.TestCase):
                 self.assertIn(f"pr-replay-gate={conclusion}", out)
 
     def test_require_check_flag_waits_then_passes_and_rejects_empty(self):
-        code, out, _ = self.run_main([], args=("--require-check", "  "))
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            code, _, _ = self.run_main([], args=("--require-check", "  "))
         self.assertEqual(code, 2)
-        self.assertIn("--require-check", out)
+        self.assertIn("--require-check", err.getvalue())
 
         missing = self._pr_with_checks([check("ci")])
         passed = self._pr_with_checks([check("ci"), check("integration-suite", conclusion="SUCCESS")])
