@@ -3210,7 +3210,7 @@ class RequireCheckTests(unittest.TestCase):
     def test_require_check_flag_waits_then_passes_and_rejects_empty(self):
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
-            code, _, _ = self.run_main([], args=("--require-check", "  "))
+            code = w.main([URL, "--require-check", "  "], env={})
         self.assertEqual(code, 2)
         self.assertIn("--require-check", err.getvalue())
 
