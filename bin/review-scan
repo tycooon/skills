@@ -954,7 +954,7 @@ class PRSource:
             return None
         if GH_PR.match(url):
             return {"GH_TOKEN": token, "GITHUB_TOKEN": None}
-        return {"GITLAB_TOKEN": token}
+        return {"GITLAB_TOKEN": token, "GITLAB_ACCESS_TOKEN": None}
 
     def covers(self, spec, key):
         return covers(spec, key)

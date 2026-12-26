@@ -1313,7 +1313,7 @@ class ScheduledTokens(Base):
             )
             self.assertEqual(
                 rs.SOURCE.run_env(None, [(gl_url, gl_row, "new", 1)]),
-                {"GITLAB_TOKEN": "gl-bot-tok"},
+                {"GITLAB_TOKEN": "gl-bot-tok", "GITLAB_ACCESS_TOKEN": None},
             )
             gh_fallback = dict(gh_row, posting_fallback={"bot": "bot", "variable": "PR_REVIEW_GH_TOKEN"})
             self.assertEqual(
@@ -1325,6 +1325,58 @@ class ScheduledTokens(Base):
                 rs.SOURCE.run_env(None, [(gl_url, gl_fallback, "new", 1)]),
                 {"GITLAB_TOKEN": None, "GITLAB_ACCESS_TOKEN": None},
             )
+
+    def test_wrapper_scopes_run_env_to_child_and_not_chained_tick(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            pidfile = tmp_path / "run.pid"
+            pidfile.write_text("1")
+            child_out = tmp_path / "child.json"
+            chain_out = tmp_path / "chain.json"
+            fake_exe = tmp_path / "fake-exe"
+            fake_exe.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, os, sys\n"
+                f"open({str(chain_out)!r}, 'w').write(json.dumps({{k: os.environ.get(k) for k in "
+                "('GH_TOKEN', 'GITHUB_TOKEN', '_AW_RUN_SET', '_AW_RUN_UNSET', '_AW_VAL_GH_TOKEN')}))\n"
+            )
+            fake_exe.chmod(0o755)
+            child_cmd = [
+                sys.executable, "-c",
+                "import json, os; "
+                f"open({str(child_out)!r}, 'w').write(json.dumps({{k: os.environ.get(k) for k in "
+                "('GH_TOKEN', 'GITHUB_TOKEN', '_AW_RUN_SET', '_AW_RUN_UNSET', '_AW_VAL_GH_TOKEN')}))",
+            ]
+            env = dict(os.environ)
+            env.update({
+                "GH_TOKEN": "orig-gh",
+                "GITHUB_TOKEN": "orig-github",
+                "_AW_RUN_SET": "GH_TOKEN",
+                "_AW_RUN_UNSET": "GITHUB_TOKEN",
+                "_AW_VAL_GH_TOKEN": "bot-secret-tok",
+            })
+            wrapper = ["/bin/sh", "-c", rs.engine.WRAPPER, str(pidfile), str(fake_exe), "w", "0", *child_cmd]
+            r = rs.subprocess.run(wrapper, env=env, capture_output=True, text=True, timeout=15)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            # Wait briefly for the backgrounded chained tick to write its env snapshot.
+            for _ in range(50):
+                if chain_out.exists() and chain_out.stat().st_size > 0:
+                    break
+                rs.time.sleep(0.05)
+            self.assertEqual(json.loads(child_out.read_text()), {
+                "GH_TOKEN": "bot-secret-tok",
+                "GITHUB_TOKEN": None,
+                "_AW_RUN_SET": None,
+                "_AW_RUN_UNSET": None,
+                "_AW_VAL_GH_TOKEN": None,
+            })
+            self.assertEqual(json.loads(chain_out.read_text()), {
+                "GH_TOKEN": "orig-gh",
+                "GITHUB_TOKEN": "orig-github",
+                "_AW_RUN_SET": None,
+                "_AW_RUN_UNSET": None,
+                "_AW_VAL_GH_TOKEN": None,
+            })
 
     def test_an_unresolvable_login_starts_no_run_and_resolves_once_per_tick(self):
         with patch.object(rs, "posting_login", return_value=None) as login:

@@ -399,7 +399,15 @@ def graphql(query, **variables):
             checks_unreadable = True
             print("checks unreadable with this token; reading CI from Actions runs", file=sys.stderr)
     elif r.returncode != 0 or errors:
-        raise RuntimeError(r.stderr.strip() or "gh api graphql failed")
+        detail = "; ".join(
+            f"{e.get('type', '')}: {e.get('message', '')}".strip(": ")
+            for e in errors
+            if e.get("type") or e.get("message")
+        )
+        msg = r.stderr.strip()
+        if detail and detail not in msg:
+            msg = f"{msg} ({detail})" if msg else detail
+        raise RuntimeError(msg or "gh api graphql failed")
     return body["data"]
 
 
@@ -407,25 +415,30 @@ def is_rate_limit_error(error):
     """Whether an error message indicates a GitHub/host API rate limit."""
     text = str(error).lower()
     return (
-        "rate limit exceeded" in text
+        bool(re.search(r"rate limit\b.*exceeded", text))
         or "secondary rate limit" in text
         or "rate_limited" in text
     )
 
 
-def rate_limit_reset(error):
-    """Return the Unix reset timestamp from GitHub's free rate_limit endpoint, or None."""
-    bucket = "graphql" if "graphql" in str(error).lower() else "core"
+def rate_limit_reset(_error=None):
+    """Return the Unix reset timestamp of any exhausted GitHub primary bucket (core/graphql), or None."""
     try:
-        r = gh(["api", "rate_limit", "--jq", f".resources.{bucket}.reset"])
+        r = gh(["api", "rate_limit"])
     except (OSError, subprocess.SubprocessError):
         return None
     if r.returncode != 0:
         return None
     try:
-        return int(r.stdout.strip())
+        resources = (json.loads(r.stdout) or {}).get("resources") or {}
     except ValueError:
         return None
+    exhausted = []
+    for bucket in ("graphql", "core"):
+        info = resources.get(bucket) or {}
+        if info.get("remaining") == 0 and isinstance(info.get("reset"), int):
+            exhausted.append(info["reset"])
+    return max(exhausted) if exhausted else None
 
 
 def rate_limit_wait_seconds(error, now, reset_fn=rate_limit_reset):

@@ -144,9 +144,16 @@ LOCAL_KILL_GRACE = 2.0
 LOCAL_STOP_POLL = 0.05
 TIMEOUT_BACKOFF = (120, 240, 480, 900)
 SHARED = ("CLAUDE.md", "settings.json", "skills", "plugins")
-WRAPPER = """exe=$1 watch=$2 min=$3; shift 3
+WRAPPER = r"""exe=$1 watch=$2 min=$3; shift 3
 start=$(date +%s)
-"$@"; rc=$?
+(
+  for k in ${_AW_RUN_UNSET:-}; do unset "$k"; done
+  for k in ${_AW_RUN_SET:-}; do eval "export $k=\"\$_AW_VAL_$k\""; unset "_AW_VAL_$k"; done
+  unset _AW_RUN_SET _AW_RUN_UNSET
+  exec "$@"
+); rc=$?
+for k in ${_AW_RUN_SET:-}; do unset "_AW_VAL_$k"; done
+unset _AW_RUN_SET _AW_RUN_UNSET
 rm -f "$0"
 if [ $(( $(date +%s) - start )) -ge "$min" ]; then "$exe" tick --chained "$watch" >/dev/null 2>&1 & fi
 exit $rc"""
@@ -1741,11 +1748,19 @@ def spawn_run(w, url, brief, model=None):
             extra_env = w.__dict__.pop("_run_env", None)
             if extra_env:
                 env = dict(env)
+                set_keys, unset_keys = [], []
                 for k, v in extra_env.items():
+                    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", k):
+                        raise ValueError(f"invalid run_env variable name: {k!r}")
                     if v is None:
-                        env.pop(k, None)
+                        unset_keys.append(k)
                     else:
-                        env[k] = v
+                        set_keys.append(k)
+                        env[f"_AW_VAL_{k}"] = v
+                if set_keys:
+                    env["_AW_RUN_SET"] = " ".join(set_keys)
+                if unset_keys:
+                    env["_AW_RUN_UNSET"] = " ".join(unset_keys)
             with open(brief_path) as stdin, open(log_path, "w") as out:
                 p = subprocess.Popen(wrapper, stdin=stdin, stdout=out, stderr=subprocess.STDOUT, cwd=cfg.get("run_dir", str(w.dir)),
                                      start_new_session=True, env=env)
