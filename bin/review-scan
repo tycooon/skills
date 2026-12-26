@@ -942,6 +942,20 @@ class PRSource:
         key, row, reason, _ = batch[0]
         return build_brief(w, row, w.prs[key], reason, [r for k, r in listed.items() if k != key], now)
 
+    def run_env(self, w, batch):
+        row = batch[0][1]
+        url = row["url"]
+        if row.get("posting_fallback"):
+            if GH_PR.match(url):
+                return {v: None for v in GH_TOKEN_VARS}
+            return {v: None for v in GL_TOKEN_VARS}
+        token = os.environ.get(posting_variable(row))
+        if not token:
+            return None
+        if GH_PR.match(url):
+            return {"GH_TOKEN": token, "GITHUB_TOKEN": None}
+        return {"GITLAB_TOKEN": token, "GITLAB_ACCESS_TOKEN": None}
+
     def covers(self, spec, key):
         return covers(spec, key)
 
