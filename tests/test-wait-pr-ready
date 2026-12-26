@@ -1125,6 +1125,38 @@ class Loop(unittest.TestCase):
         _, _, waits = self.run_main([waiting, waiting, waiting, later, ready_pr()])
         self.assertEqual(waits, [60, 60, 120, 60])
 
+    def test_long_quiet_wait_widens_backoff_to_five_minutes(self):
+        waiting = ready_pr(reviewThreads={"nodes": [{"isResolved": False}]})
+        _, _, waits = self.run_main([waiting] * 9 + [ready_pr()])
+        self.assertEqual(waits, [60, 60, 120, 120, 120, 120, 180, 300, 300])
+
+    def test_rate_limit_sleeps_until_reset_then_recovers(self):
+        original = w.rate_limit_reset
+        # Fake clock starts at 2026-10-15T10:00:00Z.
+        base = int(w.datetime(2026, 10, 15, 10, 0, 0, tzinfo=w.timezone.utc).timestamp())
+        w.rate_limit_reset = lambda _err: base + 420
+        try:
+            code, out, waits = self.run_main([
+                RuntimeError("gh: API rate limit exceeded for user ID 1 (HTTP 403)"),
+                ready_pr(),
+            ])
+        finally:
+            w.rate_limit_reset = original
+        self.assertEqual(code, 0, out)
+        self.assertEqual(waits, [425])
+
+    def test_rate_limit_wait_is_bounded_by_max_rate_limit_waits(self):
+        original = w.rate_limit_reset
+        w.rate_limit_reset = lambda _err: None
+        try:
+            err = RuntimeError("gh: API rate limit exceeded (HTTP 403)")
+            code, out, waits = self.run_main([err] * (w.MAX_RATE_LIMIT_WAITS + w.MAX_FAILED_READS))
+        finally:
+            w.rate_limit_reset = original
+        self.assertEqual(code, 2)
+        self.assertTrue(out.startswith("error:"))
+        self.assertEqual(len(waits), w.MAX_RATE_LIMIT_WAITS + w.MAX_FAILED_READS - 1)
+
     def test_transient_read_failures_retry_then_give_up(self):
         code, _, _ = self.run_main([RuntimeError("timeout"), ready_pr()])
         self.assertEqual(code, 0)

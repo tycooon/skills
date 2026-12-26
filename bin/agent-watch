@@ -892,7 +892,11 @@ def tick(w, a, spawn):
                 shell_command(cfg["prepare_cmd"], cfg["run_dir"])
             model = model_for_batch(w, batch)
             brief = SOURCE.brief(w, batch, listed, now)
-            log = spawn(w, key, brief, model)
+            w._run_env = SOURCE.run_env(w, batch) if hasattr(SOURCE, "run_env") else None
+            try:
+                log = spawn(w, key, brief, model)
+            finally:
+                w.__dict__.pop("_run_env", None)
         except RunBlocked as e:
             record_blocked(e)
             continue
@@ -1734,6 +1738,14 @@ def spawn_run(w, url, brief, model=None):
                 started = now_utc().timestamp()
                 os.utime(runfile, (started, started))
         else:
+            extra_env = w.__dict__.pop("_run_env", None)
+            if extra_env:
+                env = dict(env)
+                for k, v in extra_env.items():
+                    if v is None:
+                        env.pop(k, None)
+                    else:
+                        env[k] = v
             with open(brief_path) as stdin, open(log_path, "w") as out:
                 p = subprocess.Popen(wrapper, stdin=stdin, stdout=out, stderr=subprocess.STDOUT, cwd=cfg.get("run_dir", str(w.dir)),
                                      start_new_session=True, env=env)

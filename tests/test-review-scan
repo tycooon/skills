@@ -734,10 +734,10 @@ class Wait(unittest.TestCase):
 
     def test_quiet_cap_and_backoff(self):
         unchanged = [row(PR1)]
-        code, line, delays = self.run_wait(*([unchanged] * 122))
+        code, line, delays = self.run_wait(*([unchanged] * 54))
         self.assertEqual(code, 13)
         self.assertEqual(line, f"quiet: no change on {PR1} for 4h; activity {RECENT}")
-        self.assertEqual(delays, [60, 60] + [120] * 119)
+        self.assertEqual(delays, [60, 60, 120, 120, 120, 120, 180] + [300] * 46)
 
     def test_six_failed_reads_give_up(self):
         code, line, delays = self.run_wait(*([rs.ScanError("unreadable")] * 6))
@@ -828,7 +828,7 @@ class Wait(unittest.TestCase):
         own_at = "2026-10-23T10:00:05Z"
         unchanged = [row(PR1, updated=own_at)]
         code, line, _ = self.run_wait(
-            *([unchanged] * 122),
+            *([unchanged] * 54),
             own=("bot",), activities=[act(updated=own_at, authors=("bot",))],
         )
         self.assertEqual(code, 13)
@@ -1301,6 +1301,30 @@ class ScheduledTokens(Base):
         with patch.dict(os.environ, {"ACME_TOKEN": "x"}):
             self.assertEqual(self.cli("tick", self.watch)[0], 0)
         self.assertEqual(len(self.spawned), 2)
+
+    def test_run_env_exports_posting_token_for_reads_and_clears_on_fallback(self):
+        gh_row = row(PR1)
+        gl_url = "https://git.example.com/g/p/-/merge_requests/3"
+        gl_row = row(gl_url)
+        with patch.dict(os.environ, {"PR_REVIEW_GH_TOKEN": "gh-bot-tok", "PR_REVIEW_GITLAB_TOKEN": "gl-bot-tok"}):
+            self.assertEqual(
+                rs.SOURCE.run_env(None, [(PR1, gh_row, "new", 1)]),
+                {"GH_TOKEN": "gh-bot-tok", "GITHUB_TOKEN": None},
+            )
+            self.assertEqual(
+                rs.SOURCE.run_env(None, [(gl_url, gl_row, "new", 1)]),
+                {"GITLAB_TOKEN": "gl-bot-tok"},
+            )
+            gh_fallback = dict(gh_row, posting_fallback={"bot": "bot", "variable": "PR_REVIEW_GH_TOKEN"})
+            self.assertEqual(
+                rs.SOURCE.run_env(None, [(PR1, gh_fallback, "new", 1)]),
+                {"GH_TOKEN": None, "GITHUB_TOKEN": None},
+            )
+            gl_fallback = dict(gl_row, posting_fallback={"bot": "bot", "variable": "PR_REVIEW_GITLAB_TOKEN"})
+            self.assertEqual(
+                rs.SOURCE.run_env(None, [(gl_url, gl_fallback, "new", 1)]),
+                {"GITLAB_TOKEN": None, "GITLAB_ACCESS_TOKEN": None},
+            )
 
     def test_an_unresolvable_login_starts_no_run_and_resolves_once_per_tick(self):
         with patch.object(rs, "posting_login", return_value=None) as login:
