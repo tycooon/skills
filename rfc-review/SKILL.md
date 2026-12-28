@@ -7,24 +7,26 @@ description: "Review an RFC PR or MR from the problem up: measure the problem, t
 
 An ordinary review checks a change against its own description. An RFC review first asks whether the description is solving the right problem at the right size. Use this for a PR or MR whose title carries `[RFC]`, when the user names it for review. It adds to [review-pr](../review-pr/SKILL.md)'s *RFC pull requests* rules, which still govern what is posted: one thread per finding and per question, no approval while a question is open.
 
-Assume nothing is decided, even where the RFC records an owner decision: a decision made before the evidence can be reopened by it. Reopening one is the owner's choice, made in the session (step 5), not an argument to hold with the author.
-
-**The plan changes only through the owner.** A finding names what is wrong or missing, with the evidence, and the author answers it. A fix that completes what the RFC already sets out to do belongs in the finding. A change to the plan is different: another path, a part added or dropped, a different order, a rollout gate or its pass criterion, a duty for the owner, a recorded decision reversed. Put each of those to the owner in the session before it reaches the PR (step 5). An author, above all an agent, tends to adopt a reviewer's suggestion as written and may record it as decided, so a suggestion posted on the PR changes the plan without the owner. When you can't tell which kind a fix is, treat it as a change to the plan.
-
 ## Whose RFC it is
 
 Settle this before step 1, because it decides who "the owner" is. The owner is the person who decides the RFC. That is the user only when they wrote it, had an agent write it for them, or say it is theirs. Being asked to review an RFC doesn't make the user its owner, and neither does deciding what this review argues for. When someone else opened the PR and nothing says the RFC is the user's, treat it as someone else's. Ask only when the signs conflict.
 
-The steps below are written for the user's own RFC. When it is someone else's, the user is a reviewer, and these rules replace what the steps say about the owner:
+The rest of this skill is written for the user's own RFC. When it is someone else's, the user is a reviewer, and these rules replace what it says about the owner:
 
 - **Never call the user the owner**, on the PR or in the session. Never post their answer as a decision, the owner's or anyone's, or quote it as one: the author would build it into the spec.
-- **Plan changes (step 5) still go to the user first.** They decide what your review argues for, not what the RFC does. Post what they back as a proposal from the review, with its evidence, on the line it changes. The author may refuse it with a reason.
+- **Plan changes (step 5) still go to the user first.** They decide what your review argues for, not what the RFC does. Post what they back as a proposal from the review, with its evidence, on the line it changes. The author may refuse it with a reason. While a change waits on the user, its finding names the gap and says a proposal may follow, not that the fix is with the owner.
 - **Open questions are settled with the author on their threads.** Give the user your position on each in the report. When no evidence settles a question, say on its thread that it is for the author and the RFC's owner, and don't ask the user to decide it.
 - **Decisions the spec records belong to the author and the RFC's owner**, including one that turns down your proposal. Accept it and resolve the thread, unless your evidence shows a defect: then argue the defect as a finding. Tell the user about it, but don't ask them to confirm or overrule it. Skip report item 6.
 - **The watch (step 7) pauses only while a proposal waits on the user.** A question waiting on the author or the RFC's owner is what the waiter is for.
 - **Merging (step 8) is not yours to offer**, and an approval is a reviewer's verdict, not permission to merge.
 
 If you posted something as the owner's decision and it wasn't, correct it on the PR at once. Name each point it touched, so the author can reopen what they adopted because of it.
+
+## Who changes the plan
+
+Assume nothing is decided, even where the RFC records an owner decision: a decision made before the evidence can be reopened by it. Reopening one is the owner's choice, made in the session (step 5), not an argument to hold with the author.
+
+**The plan changes only through the owner.** A finding names what is wrong or missing, with the evidence, and the author answers it. A fix that completes what the RFC already sets out to do belongs in the finding. A change to the plan is different: another path, a part added or dropped, a different order, a rollout gate or its pass criterion, a duty for the owner, a recorded decision reversed. Put each of those to the owner in the session before it reaches the PR (step 5). An author, above all an agent, tends to adopt a reviewer's suggestion as written and may record it as decided, so a suggestion posted on the PR changes the plan without the owner. When you can't tell which kind a fix is, treat it as a change to the plan.
 
 ## 1. Read the problem before the solution
 
